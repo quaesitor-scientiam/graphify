@@ -135,12 +135,32 @@ fn save_cache(out_dir string, bin_hash string, entries []CacheEntry) {
 	if bin_hash == '' {
 		return // don't write a cache load_cache could never trust anyway
 	}
-	mut lines := []string{cap: entries.len + 2}
-	lines << cache_format
-	lines << 'binary:${bin_hash}'
+	path := os.join_path(out_dir, cache_file_name)
+	// not opened: nothing was written, and an earlier cache stays as it was
+	mut f := os.create(path) or { return }
+	write_cache_to(mut f, bin_hash, entries) or {
+		// a cache is only ever an optimization; a partly written one is removed,
+		// since a cut line could still decode (load_cache), and the next extract
+		// parses every file again
+		f.close()
+		os.rm(path) or {}
+		return
+	}
+	f.close()
+}
+
+// write_cache_to writes the cache to `f` one line at a time: joined first, the vlang
+// tree's lines took a 138 MiB block, the kind Boehm can refuse. A failed write stops
+// it and is returned.
+fn write_cache_to(mut f os.File, bin_hash string, entries []CacheEntry) ! {
+	write_cache_piece(mut f, cache_format)!
+	write_cache_piece(mut f, '\nbinary:${bin_hash}')!
 	for e in entries {
 		stale_flag := if e.stale { '1' } else { '0' }
-		lines << '${e.rel}\t${e.hash}\t${stale_flag}\t${encode_file_result(e.fr)}'
+		write_cache_piece(mut f, '\n${e.rel}\t${e.hash}\t${stale_flag}\t${encode_file_result(e.fr)}')!
 	}
-	os.write_file(os.join_path(out_dir, cache_file_name), lines.join('\n')) or {}
+}
+
+fn write_cache_piece(mut f os.File, s string) ! {
+	unsafe { f.write_full_buffer(s.str, uint(s.len))! }
 }

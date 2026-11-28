@@ -3,6 +3,7 @@ module graphify
 import os
 import time
 import x.json2
+import strings
 
 fn C.LockFile(file voidptr, offset_low u32, offset_high u32, bytes_low u32, bytes_high u32) int
 
@@ -8527,6 +8528,7 @@ module json2
 		'app/app.v':           'module app
 
 import x.json2
+import strings
 
 fn show(s string) int {
 	return json2.decode[int](s) or { 0 }
@@ -21262,4 +21264,359 @@ fn main() {
 	assert static_calls(g, 'on_lambda').filter(it.contains('show')) == ['p.Aa.show:inferred']
 	assert static_calls(g, 'on_method_lambda').filter(it.contains('show')) == ['p.Aa.show:inferred']
 	assert static_calls(g, 'on_fn_param').filter(it.contains('show')) == ['p.ID.show:inferred']
+}
+
+// edge_names lists each edge as `kind from>to`, in order.
+fn edge_names(edges []Edge) []string {
+	return edges.map('${it.kind} ${it.from}>${it.to}')
+}
+
+fn test_regenerate_defines_rewrites_in_place_when_the_edges_fit() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:     'm.a'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.b'
+			kind:   .function
+			parent: 'm'
+		},
+	]
+	g.edges = [
+		Edge{
+			from: 'm'
+			to:   'old.a'
+			kind: .defines
+		},
+		Edge{
+			from: 'm.a'
+			to:   'm.b'
+			kind: .calls
+		},
+		Edge{
+			from: 'm'
+			to:   'old.b'
+			kind: .defines
+		},
+	]
+	before := voidptr(g.edges.data)
+	regenerate_defines(mut g)
+	assert edge_names(g.edges) == ['calls m.a>m.b', 'defines m>m.a', 'defines m>m.b']
+	// no second array: the giant copy this replaced was refused by Boehm on CI
+	assert voidptr(g.edges.data) == before
+}
+
+fn test_regenerate_defines_grows_once_when_the_defines_outnumber_the_edges() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:     'm.a'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.b'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.c'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.d'
+			kind:   .function
+			parent: 'm'
+		},
+	]
+	g.edges = [
+		Edge{
+			from: 'm.a'
+			to:   'm.b'
+			kind: .calls
+		},
+		Edge{
+			from: 'm'
+			to:   'old.a'
+			kind: .defines
+		},
+	]
+	regenerate_defines(mut g)
+	assert edge_names(g.edges) == ['calls m.a>m.b', 'defines m>m.a', 'defines m>m.b',
+		'defines m>m.c', 'defines m>m.d']
+	// one array of the size needed, not one doubled past it
+	assert g.edges.cap == 5
+}
+
+fn test_disambiguate_ids_renames_edges_in_place() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:     'main.main'
+			name:   'main'
+			kind:   .function
+			parent: 'main'
+			file:   'a.v'
+		},
+		Symbol{
+			id:     'main.main'
+			name:   'main'
+			kind:   .function
+			parent: 'main'
+			file:   'b.v'
+		},
+	]
+	g.edges = [
+		Edge{
+			from: 'main'
+			to:   'main.main'
+			kind: .defines
+		},
+		Edge{
+			from: 'main.main'
+			to:   'helper_a'
+			kind: .calls
+			file: 'a.v'
+		},
+		Edge{
+			from: 'main'
+			to:   'main.main'
+			kind: .defines
+		},
+		Edge{
+			from: 'main.main'
+			to:   'helper_b'
+			kind: .calls
+			file: 'b.v'
+		},
+	]
+	before := voidptr(g.edges.data)
+	disambiguate_ids(mut g)
+	assert edge_names(g.edges) == ['calls main.main@a.v>helper_a',
+		'calls main.main@b.v>helper_b', 'defines main>main.main@a.v',
+		'defines main>main.main@b.v']
+	assert voidptr(g.edges.data) == before
+}
+
+fn test_resolve_initializer_callers_rewrites_and_drops_in_place() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:   'm.limit'
+			name: 'limit'
+			kind: .constant
+			file: 'a.v'
+			line: 3
+		},
+	]
+	g.edges = [
+		Edge{
+			from: initializer_from(.constant, 'a.v', 3, 'limit')
+			to:   'compute'
+			kind: .calls
+		},
+		Edge{
+			from: initializer_from(.constant, 'a.v', 9, 'gone')
+			to:   'other'
+			kind: .calls
+		},
+		Edge{
+			from: 'm.f'
+			to:   'm.g'
+			kind: .calls
+		},
+	]
+	before := voidptr(g.edges.data)
+	resolve_initializer_callers(mut g)
+	assert edge_names(g.edges) == ['calls m.limit>compute', 'calls m.f>m.g']
+	assert voidptr(g.edges.data) == before
+}
+
+// json_test_graph is a graph with escaped strings, lines, builds and a library,
+// larger than the small chunks the tests write it in.
+fn json_test_graph() Graph {
+	return Graph{
+		root:    '/r'
+		roots:   {
+			'vlib': '/v/vlib'
+		}
+		symbols: []Symbol{len: 40, init: Symbol{
+			id:        'm.f${index}'
+			name:      'f"${index}'
+			kind:      .function
+			signature: 'fn f${index}()\n'
+			file:      'a.v'
+			line:      index
+		}}
+		edges:   []Edge{len: 60, init: Edge{
+			from:  'm.f${index}'
+			to:    'm.f${index + 1}'
+			kind:  .calls
+			lines: [index, index + 1]
+			build: if index % 3 == 0 { 'linux' } else { '' }
+		}}
+		library: Library{
+			roots:   {
+				'vlib': '/v/vlib'
+			}
+			symbols: [Symbol{
+				id:   'os.ls'
+				name: 'ls'
+				kind: .function
+			}]
+		}
+	}
+}
+
+fn test_save_graph_in_chunks_writes_what_graph_to_json_builds() {
+	dir := store_test_dir('chunks')
+	g := json_test_graph()
+	whole := graph_to_json(g)
+	assert whole.len > 2000
+	for chunk in [1, 16, 1000, whole.len, whole.len * 2] {
+		path := os.join_path(dir, 'graph_${chunk}.json')
+		write_graph_file(g, path, chunk)!
+		assert os.read_file(path)! == whole, 'chunk ${chunk}'
+	}
+}
+
+fn test_a_failed_chunk_write_is_an_error() {
+	dir := store_test_dir('chunk_fail')
+	path := os.join_path(dir, 'graph.json')
+	os.write_file(path, '')!
+	// opened for reading only, so the first write fails
+	mut f := os.open(path)!
+	defer {
+		f.close()
+	}
+	write_graph_json_to(json_test_graph(), mut f, 16) or {
+		return
+	}
+	assert false, 'a write to a file opened for reading succeeded'
+}
+
+fn test_save_cache_writes_the_lines_it_joined_before() {
+	dir := cache_test_dir('lines')
+	entries := [
+		CacheEntry{
+			rel:  'a.v'
+			hash: 'h1'
+			fr:   FileResult{
+				symbols: [Symbol{ id: 'm.a', name: 'a', kind: .function }]
+			}
+		},
+		CacheEntry{
+			rel:   'b.v'
+			hash:  'h2'
+			stale: true
+		},
+	]
+	save_cache(dir, 'bin1', entries)
+	mut want := [cache_format, 'binary:bin1']
+	for e in entries {
+		want << '${e.rel}\t${e.hash}\t${if e.stale { '1' } else { '0' }}\t${encode_file_result(e.fr)}'
+	}
+	assert os.read_file(os.join_path(dir, cache_file_name))! == want.join('\n')
+}
+
+// graph_to_json builds graph.json whole, as one string, the way save_graph did
+// before it wrote in chunks.
+fn graph_to_json(g Graph) string {
+	mut o := JsonOut{
+		sb: strings.new_builder(1024)
+	}
+	// without a file, nothing can fail
+	write_graph_json(g, mut o) or { panic(err) }
+	return o.sb.str()
+}
+
+$if !windows {
+	#include <sys/resource.h>
+}
+
+struct C.rlimit {
+mut:
+	rlim_cur u64
+	rlim_max u64
+}
+
+fn C.getrlimit(resource int, limit &C.rlimit) int
+fn C.setrlimit(resource int, limit &C.rlimit) int
+
+// cache_test_entries are cache entries whose lines are far longer than `bytes`.
+fn cache_test_entries(bytes int) []CacheEntry {
+	return []CacheEntry{len: 4, init: CacheEntry{
+		rel:  'f${index}.v'
+		hash: 'h${index}'
+		fr:   FileResult{
+			symbols: [Symbol{
+				id:   'm.f${index}'
+				name: 'f'
+				kind: .function
+				doc:  'd'.repeat(bytes)
+			}]
+		}
+	}}
+}
+
+fn test_a_failed_cache_write_is_an_error() {
+	dir := cache_test_dir('write_fail')
+	path := os.join_path(dir, 'cache')
+	os.write_file(path, '')!
+	// opened for reading only, so the first write fails
+	mut f := os.open(path)!
+	defer {
+		f.close()
+	}
+	write_cache_to(mut f, 'bin1', cache_test_entries(100)) or { return }
+	assert false, 'a cache write to a file opened for reading succeeded'
+}
+
+// Linux and macOS: the file size limit makes a write past 2 KiB fail (EFBIG) after
+// the cache file has been created, which no file Windows offers does.
+fn test_a_cache_write_that_fails_part_way_leaves_no_cache() {
+	$if !windows {
+		dir := cache_test_dir('cut')
+		path := os.join_path(dir, cache_file_name)
+		os.write_file(path, 'an earlier cache')!
+		mut old := C.rlimit{}
+		assert C.getrlimit(C.RLIMIT_FSIZE, &old) == 0
+		prev := os.signal_opt(.xfsz, os.SignalHandler(C.SIG_IGN))!
+		defer {
+			os.signal_opt(.xfsz, prev) or {}
+		}
+		small := C.rlimit{
+			rlim_cur: 2048
+			rlim_max: old.rlim_max
+		}
+		assert C.setrlimit(C.RLIMIT_FSIZE, &small) == 0
+		defer {
+			C.setrlimit(C.RLIMIT_FSIZE, &old)
+		}
+		save_cache(dir, 'bin1', cache_test_entries(10000))
+		assert C.setrlimit(C.RLIMIT_FSIZE, &old) == 0
+		assert !os.exists(path), 'a cut cache was left: ${os.file_size(path)} bytes'
+	}
+}
+
+// A cache file that can't be opened for writing (read-only; as root on Linux and
+// macOS it opens anyway, so the test stops there) keeps what it held, as before.
+fn test_a_cache_that_cannot_be_opened_keeps_the_earlier_one() {
+	dir := cache_test_dir('unopened')
+	path := os.join_path(dir, cache_file_name)
+	os.write_file(path, 'an earlier cache')!
+	os.chmod(path, 0o444)!
+	defer {
+		os.chmod(path, 0o644) or {}
+	}
+	if mut f := os.open_append(path) {
+		f.close()
+		return
+	}
+	save_cache(dir, 'bin1', cache_test_entries(100))
+	assert os.read_file(path)! == 'an earlier cache'
 }

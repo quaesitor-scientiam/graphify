@@ -21,9 +21,13 @@ import time
 // file's name includes this process's pid so two extracts racing on the same
 // `path` never collide on the temp file itself (only one of them wins the
 // final publish; the loser's own write is otherwise undisturbed).
+//
+// The JSON goes to the temp file graph_json_chunk bytes at a time: built whole,
+// the vlang graph took a 264 MiB block and a 147 MiB copy of it, the kind of
+// block Boehm can refuse (see write_graph_json_to).
 pub fn save_graph(g Graph, path string) ! {
 	tmp := '${path}.tmp.${os.getpid()}'
-	os.write_file(tmp, graph_to_json(g)) or {
+	write_graph_file(g, tmp, graph_json_chunk) or {
 		os.rm(tmp) or {}
 		return err
 	}
@@ -138,86 +142,135 @@ fn read_graph_file(path string) !string {
 	return os.read_file(path)!
 }
 
-// graph_to_json manually builds compact JSON for the graph. Every field write
-// goes through write_string/write_u8/write_decimal (all allocation-free) to
-// avoid string interpolation, which allocates a fresh string per call.
-fn graph_to_json(g Graph) string {
-	mut sb := strings.new_builder(g.symbols.len * 120 + g.edges.len * 60)
-	sb.write_string('{"root":')
-	write_json_str(mut sb, g.root)
-	sb.write_string(',"roots":{')
+// graph_json_chunk is how many bytes of graph.json save_graph holds before it
+// writes them out.
+const graph_json_chunk = 4 * 1024 * 1024
+
+// JsonOut is where write_graph_json puts the JSON: `sb`, which spill empties into
+// `file` once it holds `chunk` bytes. Without a file it keeps everything.
+struct JsonOut {
+	chunk int
+mut:
+	sb   strings.Builder
+	file &os.File = unsafe { nil }
+}
+
+// spill writes what `sb` holds to the file and empties it, once it holds `chunk`
+// bytes, or at all with `all`. Without a file it does nothing.
+fn (mut o JsonOut) spill(all bool) ! {
+	if isnil(o.file) || o.sb.len == 0 || (!all && o.sb.len < o.chunk) {
+		return
+	}
+	unsafe { o.file.write_full_buffer(o.sb.data, uint(o.sb.len))! }
+	o.sb.go_back_to(0)
+}
+
+// write_graph_file writes graph.json to `path` (created or truncated), `chunk`
+// bytes at a time. A failed write is returned; what was written stays, which
+// save_graph removes.
+fn write_graph_file(g Graph, path string, chunk int) ! {
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	write_graph_json_to(g, mut f, chunk)!
+}
+
+// write_graph_json_to writes graph.json to `f`, holding at most about `chunk`
+// bytes (more only while one symbol or edge is longer). A failed write stops it
+// and is returned.
+fn write_graph_json_to(g Graph, mut f os.File, chunk int) ! {
+	mut o := JsonOut{
+		chunk: chunk
+		sb:    strings.new_builder(chunk + 4096)
+		file:  unsafe { &f }
+	}
+	write_graph_json(g, mut o)!
+	o.spill(true)!
+}
+
+// write_graph_json writes compact JSON for the graph into `o`, which it spills
+// after each symbol and edge. Every field write goes through
+// write_string/write_u8/write_decimal (all allocation-free) to avoid string
+// interpolation, which allocates a fresh string per call.
+fn write_graph_json(g Graph, mut o JsonOut) ! {
+	o.sb.write_string('{"root":')
+	write_json_str(mut o.sb, g.root)
+	o.sb.write_string(',"roots":{')
 	mut ri := 0
 	for label, root in g.roots {
 		if ri > 0 {
-			sb.write_u8(`,`)
+			o.sb.write_u8(`,`)
 		}
-		write_json_str(mut sb, label)
-		sb.write_u8(`:`)
-		write_json_str(mut sb, root)
+		write_json_str(mut o.sb, label)
+		o.sb.write_u8(`:`)
+		write_json_str(mut o.sb, root)
 		ri++
 	}
-	sb.write_string('},"symbols":[')
+	o.sb.write_string('},"symbols":[')
 	for i, s in g.symbols {
 		if i > 0 {
-			sb.write_u8(`,`)
+			o.sb.write_u8(`,`)
 		}
-		write_symbol_json(mut sb, s)
+		write_symbol_json(mut o.sb, s)
+		o.spill(false)!
 	}
-	sb.write_string('],"edges":[')
+	o.sb.write_string('],"edges":[')
 	for i, e in g.edges {
 		if i > 0 {
-			sb.write_u8(`,`)
+			o.sb.write_u8(`,`)
 		}
-		sb.write_string('{"from":')
-		write_json_str(mut sb, e.from)
-		sb.write_string(',"to":')
-		write_json_str(mut sb, e.to)
-		sb.write_string(',"kind":')
-		sb.write_decimal(i64(e.kind))
-		sb.write_string(',"provenance":')
-		sb.write_decimal(i64(e.provenance))
+		o.sb.write_string('{"from":')
+		write_json_str(mut o.sb, e.from)
+		o.sb.write_string(',"to":')
+		write_json_str(mut o.sb, e.to)
+		o.sb.write_string(',"kind":')
+		o.sb.write_decimal(i64(e.kind))
+		o.sb.write_string(',"provenance":')
+		o.sb.write_decimal(i64(e.provenance))
 		if e.lines.len > 0 {
-			sb.write_string(',"lines":[')
+			o.sb.write_string(',"lines":[')
 			for j, l in e.lines {
 				if j > 0 {
-					sb.write_u8(`,`)
+					o.sb.write_u8(`,`)
 				}
-				sb.write_decimal(l)
+				o.sb.write_decimal(l)
 			}
-			sb.write_u8(`]`)
+			o.sb.write_u8(`]`)
 		}
 		if e.build != '' {
-			sb.write_string(',"build":')
-			write_json_str(mut sb, e.build)
+			o.sb.write_string(',"build":')
+			write_json_str(mut o.sb, e.build)
 		}
-		sb.write_u8(`}`)
+		o.sb.write_u8(`}`)
+		o.spill(false)!
 	}
-	sb.write_u8(`]`)
+	o.sb.write_u8(`]`)
 	// only a graph that reads a library has the section, so one without stays
 	// byte for byte as before
 	if g.library.symbols.len > 0 || g.library.roots.len > 0 {
-		sb.write_string(',"library":{"roots":{')
+		o.sb.write_string(',"library":{"roots":{')
 		mut li := 0
 		for label, root in g.library.roots {
 			if li > 0 {
-				sb.write_u8(`,`)
+				o.sb.write_u8(`,`)
 			}
-			write_json_str(mut sb, label)
-			sb.write_u8(`:`)
-			write_json_str(mut sb, root)
+			write_json_str(mut o.sb, label)
+			o.sb.write_u8(`:`)
+			write_json_str(mut o.sb, root)
 			li++
 		}
-		sb.write_string('},"symbols":[')
+		o.sb.write_string('},"symbols":[')
 		for i, s in g.library.symbols {
 			if i > 0 {
-				sb.write_u8(`,`)
+				o.sb.write_u8(`,`)
 			}
-			write_symbol_json(mut sb, s)
+			write_symbol_json(mut o.sb, s)
+			o.spill(false)!
 		}
-		sb.write_string(']}')
+		o.sb.write_string(']}')
 	}
-	sb.write_u8(`}`)
-	return sb.str()
+	o.sb.write_u8(`}`)
 }
 
 // write_symbol_json writes one symbol of graph.json's `symbols` or `library`.
