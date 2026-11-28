@@ -153,11 +153,16 @@ struct JsonOut {
 mut:
 	sb   strings.Builder
 	file &os.File = unsafe { nil }
+	// peak is the most `sb` held at a spill, so a test can see the bound hold
+	peak int
 }
 
 // spill writes what `sb` holds to the file and empties it, once it holds `chunk`
 // bytes, or at all with `all`. Without a file it does nothing.
 fn (mut o JsonOut) spill(all bool) ! {
+	if o.sb.len > o.peak {
+		o.peak = o.sb.len
+	}
 	if isnil(o.file) || o.sb.len == 0 || (!all && o.sb.len < o.chunk) {
 		return
 	}
@@ -166,14 +171,28 @@ fn (mut o JsonOut) spill(all bool) ! {
 }
 
 // write_graph_file writes graph.json to `path` (created or truncated), `chunk`
-// bytes at a time. A failed write is returned; what was written stays, which
-// save_graph removes.
+// bytes at a time, and closes it. A failed write is returned and leaves no file.
 fn write_graph_file(g Graph, path string, chunk int) ! {
 	mut f := os.create(path)!
-	defer {
-		f.close()
+	write_graph_and_close(g, mut f, path, chunk)!
+}
+
+// write_graph_and_close writes graph.json to `f`, the file at `path`, and closes it.
+// A failed write is returned, after the file is closed and removed.
+fn write_graph_and_close(g Graph, mut f os.File, path string, chunk int) ! {
+	write_graph_json_to(g, mut f, chunk) or {
+		close_and_remove(mut f, path)
+		return err
 	}
-	write_graph_json_to(g, mut f, chunk)!
+	f.close()
+}
+
+// close_and_remove closes `f`, the file at `path` a write failed on, then removes it.
+// Closed first: Windows can't remove a file that is open. A removal that fails is not
+// reported, and leaves the cut file.
+fn close_and_remove(mut f os.File, path string) {
+	f.close()
+	os.rm(path) or {}
 }
 
 // write_graph_json_to writes graph.json to `f`, holding at most about `chunk`

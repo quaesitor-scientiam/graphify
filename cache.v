@@ -142,8 +142,7 @@ fn save_cache(out_dir string, bin_hash string, entries []CacheEntry) {
 		// a cache is only ever an optimization; a partly written one is removed,
 		// since a cut line could still decode (load_cache), and the next extract
 		// parses every file again
-		f.close()
-		os.rm(path) or {}
+		close_and_remove(mut f, path)
 		return
 	}
 	f.close()

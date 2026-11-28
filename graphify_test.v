@@ -8528,7 +8528,6 @@ module json2
 		'app/app.v':           'module app
 
 import x.json2
-import strings
 
 fn show(s string) int {
 	return json2.decode[int](s) or { 0 }
@@ -21463,16 +21462,150 @@ fn json_test_graph() Graph {
 			roots:   {
 				'vlib': '/v/vlib'
 			}
+			symbols: []Symbol{len: 20, init: Symbol{
+				id:   'os.f${index}'
+				name: 'f${index}'
+				kind: .function
+			}}
+		}
+	}
+}
+
+// graph_json_of_master is what master (22e5779) wrote for tiny_json_graph: its
+// graph_to_json built graph.json whole, as one string.
+const graph_json_of_master = r'{"root":"C:\\r \"x\"","roots":{"vlib":"/v/vlib","app":"/a\rb"},"symbols":[{"id":"m.f","name":"f\"q\\b","kind":2,"signature":"fn f()\n\tx","file":"a.v","line":3,"end_line":0,"is_pub":false,"parent":"","doc":""},{"id":"m.S","name":"S","kind":4,"signature":"","file":"b.v","line":7,"end_line":0,"is_pub":false,"parent":"","doc":"é ok"},{"id":"m.g","name":"g","kind":2,"signature":"","file":"c_linux.v","line":1,"end_line":4,"is_pub":true,"parent":"m","doc":"","build":"linux"}],"edges":[{"from":"m.f","to":"m.S","kind":1,"provenance":0,"lines":[4,5,9],"build":"linux"},{"from":"m.S","to":"m.f","kind":5,"provenance":0}],"library":{"roots":{"vlib":"/v/vlib","mods":"/v/mods"},"symbols":[{"id":"os.ls","name":"ls","kind":2,"signature":"","file":"","line":0,"end_line":0,"is_pub":false,"parent":"","doc":""},{"id":"os.File","name":"File","kind":4,"signature":"","file":"","line":0,"end_line":0,"is_pub":false,"parent":"","doc":""}]}}'
+
+// what master wrote for a library with roots and no symbols, and for one with
+// symbols and no roots
+const graph_json_of_master_lib_roots = '{"root":"","roots":{},"symbols":[],"edges":[],"library":{"roots":{"vlib":"/v/vlib"},"symbols":[]}}'
+const graph_json_of_master_lib_symbols = '{"root":"","roots":{},"symbols":[],"edges":[],"library":{"roots":{},"symbols":[{"id":"os.ls","name":"ls","kind":2,"signature":"","file":"","line":0,"end_line":0,"is_pub":false,"parent":"","doc":""}]}}'
+
+// tiny_json_graph has a string of each kind JSON escapes, two roots, a symbol with
+// every field set, an edge with lines and a build and one without, and a library
+// with two roots.
+fn tiny_json_graph() Graph {
+	return Graph{
+		root:    'C:\\r "x"'
+		roots:   {
+			'vlib': '/v/vlib'
+			'app':  '/a\rb'
+		}
+		symbols: [
+			Symbol{
+				id:        'm.f'
+				name:      'f"q\\b'
+				kind:      .function
+				signature: 'fn f()\n\tx'
+				file:      'a.v'
+				line:      3
+			},
+			Symbol{
+				id:   'm.S'
+				name: 'S'
+				kind: .struct_
+				file: 'b.v'
+				line: 7
+				doc:  'é ok'
+			},
+			Symbol{
+				id:       'm.g'
+				name:     'g'
+				kind:     .function
+				file:     'c_linux.v'
+				line:     1
+				end_line: 4
+				is_pub:   true
+				parent:   'm'
+				build:    'linux'
+			},
+		]
+		edges:   [
+			Edge{
+				from:  'm.f'
+				to:    'm.S'
+				kind:  .calls
+				lines: [4, 5, 9]
+				build: 'linux'
+			},
+			Edge{
+				from: 'm.S'
+				to:   'm.f'
+				kind: .references
+			},
+		]
+		library: Library{
+			roots:   {
+				'vlib': '/v/vlib'
+				'mods': '/v/mods'
+			}
+			symbols: [
+				Symbol{
+					id:   'os.ls'
+					name: 'ls'
+					kind: .function
+				},
+				Symbol{
+					id:   'os.File'
+					name: 'File'
+					kind: .struct_
+				},
+			]
+		}
+	}
+}
+
+fn test_graph_json_is_what_master_wrote() {
+	dir := store_test_dir('master_bytes')
+	for chunk in [1, 16, graph_json_chunk] {
+		path := os.join_path(dir, 'graph_${chunk}.json')
+		write_graph_file(tiny_json_graph(), path, chunk)!
+		assert os.read_file(path)! == graph_json_of_master, 'chunk ${chunk}'
+	}
+	assert graph_to_json(Graph{}) == '{"root":"","roots":{},"symbols":[],"edges":[]}'
+	assert graph_to_json(Graph{
+		library: Library{
+			roots: {
+				'vlib': '/v/vlib'
+			}
+		}
+	}) == graph_json_of_master_lib_roots
+	assert graph_to_json(Graph{
+		library: Library{
 			symbols: [Symbol{
 				id:   'os.ls'
 				name: 'ls'
 				kind: .function
 			}]
 		}
-	}
+	}) == graph_json_of_master_lib_symbols
 }
 
-fn test_save_graph_in_chunks_writes_what_graph_to_json_builds() {
+// graph.json is spilled after every symbol, edge and library symbol, so the buffer
+// never holds much more than one chunk: never the whole file.
+fn test_save_graph_holds_about_one_chunk_at_a_time() {
+	dir := store_test_dir('chunk_peak')
+	g := json_test_graph()
+	whole := graph_to_json(g)
+	path := os.join_path(dir, 'graph.json')
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	mut o := JsonOut{
+		chunk: 16
+		sb:    strings.new_builder(64)
+		file:  unsafe { &f }
+	}
+	write_graph_json(g, mut o)!
+	o.spill(true)!
+	// one record of json_test_graph is under 200 bytes, the whole file over 9000
+	assert whole.len > 9000
+	assert o.peak < 16 + 300, 'held ${o.peak} of ${whole.len} bytes at once'
+	// and it was measured: every spill saw at least one record
+	assert o.peak >= 16
+}
+
+fn test_save_graph_writes_the_same_bytes_in_any_chunk_size() {
 	dir := store_test_dir('chunks')
 	g := json_test_graph()
 	whole := graph_to_json(g)
@@ -21523,8 +21656,8 @@ fn test_save_cache_writes_the_lines_it_joined_before() {
 	assert os.read_file(os.join_path(dir, cache_file_name))! == want.join('\n')
 }
 
-// graph_to_json builds graph.json whole, as one string, the way save_graph did
-// before it wrote in chunks.
+// graph_to_json builds graph.json whole, as one string, through the chunked writer
+// with no file. Not an oracle for the format: test_graph_json_is_what_master_wrote is.
 fn graph_to_json(g Graph) string {
 	mut o := JsonOut{
 		sb: strings.new_builder(1024)
@@ -21601,6 +21734,31 @@ fn test_a_cache_write_that_fails_part_way_leaves_no_cache() {
 		assert C.setrlimit(C.RLIMIT_FSIZE, &old) == 0
 		assert !os.exists(path), 'a cut cache was left: ${os.file_size(path)} bytes'
 	}
+}
+
+// A cut file is closed before it is removed: on Windows an open file can't be, and
+// the removal's error is not reported. The test above covers the call on a cut write.
+fn test_a_cut_file_is_closed_and_removed() {
+	dir := cache_test_dir('discard')
+	path := os.join_path(dir, cache_file_name)
+	mut f := os.create(path)!
+	f.write_string('a cut line')!
+	close_and_remove(mut f, path)
+	assert !os.exists(path)
+}
+
+// A graph.json write that fails leaves no file: the temp file is closed and removed,
+// on Windows too (it is opened for reading only, so the first write fails).
+fn test_a_failed_graph_write_leaves_no_file() {
+	dir := store_test_dir('graph_cut')
+	path := os.join_path(dir, 'graph.json.tmp.1')
+	os.write_file(path, '')!
+	mut f := os.open(path)!
+	write_graph_and_close(json_test_graph(), mut f, path, 16) or {
+		assert !os.exists(path), 'a cut graph.json was left'
+		return
+	}
+	assert false, 'a write to a file opened for reading succeeded'
 }
 
 // A cache file that can't be opened for writing (read-only; as root on Linux and
