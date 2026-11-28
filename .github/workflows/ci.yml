@@ -224,8 +224,9 @@ jobs:
           v -prealloc test .
           v -prealloc -d prealloc_no_recycle test .
 
-      # gc_warn_on_stderr: Boehm's warnings, such as a large block it refused, go to
-      # stderr (Linux and macOS); the vlang extract below counts them
+      # gc_warn_on_stderr: Boehm's warnings, such as a large block it gave out with
+      # blacklisted pages in it, go to stderr (Linux and macOS); the vlang extract
+      # below counts them
       - name: Build CLI
         run: v -d gc_warn_on_stderr -o bin/graphify cmd/cli
 
@@ -270,7 +271,9 @@ jobs:
           # next one. Boehm turns them on for any value, even an empty one, so set
           # the variable only on Linux.
           if [ "$RUNNER_OS" = Linux ]; then export GC_PRINT_STATS=1; fi
-          # every large block Boehm refuses is warned about, not every fifth
+          # Boehm warns of every large block it gives out with blacklisted pages in it
+          # (thirdparty/libgc/gc.c, GC_allochblk_nth), not of every fifth. A block it
+          # refuses is the abort "Too many retries in GC_alloc_large", not counted here
           export GC_LARGE_ALLOC_WARN_INTERVAL=1
           status=0
           ./bin/graphify extract "$RUNNER_TEMP/vlang" --out "$RUNNER_TEMP/graph-out" 2> "$RUNNER_TEMP/gc.err" || status=$?

@@ -131,21 +131,26 @@ fn load_cache(out_dir string, bin_hash string) map[string]CacheEntry {
 // save_cache persists this run's per-file hashes + extracted results, so the
 // next extract can skip re-parsing whatever hasn't changed — provided a build
 // with the same key is the one running next time (see load_cache).
+//
+// The cache is written to a temp file and then put in place with atomic_replace,
+// as save_graph writes graph.json: load_cache takes a cut line as a whole one, so
+// the cache file must never hold part of a cache, also when the process stops
+// while it writes. When the write fails in any way, the earlier cache stays as it
+// was: it is still right for every file whose hash it holds.
 fn save_cache(out_dir string, bin_hash string, entries []CacheEntry) {
 	if bin_hash == '' {
 		return // don't write a cache load_cache could never trust anyway
 	}
 	path := os.join_path(out_dir, cache_file_name)
-	// not opened: nothing was written, and an earlier cache stays as it was
-	mut f := os.create(path) or { return }
+	tmp := '${path}.tmp.${os.getpid()}'
+	// not created: nothing was written
+	mut f := os.create(tmp) or { return }
 	write_cache_to(mut f, bin_hash, entries) or {
-		// a cache is only ever an optimization; a partly written one is removed,
-		// since a cut line could still decode (load_cache), and the next extract
-		// parses every file again
-		close_and_remove(mut f, path)
+		close_and_remove(mut f, tmp)
 		return
 	}
 	f.close()
+	atomic_replace(tmp, path) or { os.rm(tmp) or {} }
 }
 
 // write_cache_to writes the cache to `f` one line at a time: joined first, the vlang

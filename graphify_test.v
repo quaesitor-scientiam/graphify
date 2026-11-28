@@ -21709,9 +21709,15 @@ fn test_a_failed_cache_write_is_an_error() {
 	assert false, 'a cache write to a file opened for reading succeeded'
 }
 
+// cache_temp_files are the names in `dir` that save_cache's temp file takes.
+fn cache_temp_files(dir string) []string {
+	return (os.ls(dir) or { []string{} }).filter(it.starts_with('${cache_file_name}.tmp.'))
+}
+
 // Linux and macOS: the file size limit makes a write past 2 KiB fail (EFBIG) after
-// the cache file has been created, which no file Windows offers does.
-fn test_a_cache_write_that_fails_part_way_leaves_no_cache() {
+// the temp file has been created, which no file Windows offers does. The cache the
+// earlier run wrote is still there, whole, and the cut temp file is gone.
+fn test_a_cache_write_that_fails_part_way_keeps_the_earlier_cache() {
 	$if !windows {
 		dir := cache_test_dir('cut')
 		path := os.join_path(dir, cache_file_name)
@@ -21732,7 +21738,8 @@ fn test_a_cache_write_that_fails_part_way_leaves_no_cache() {
 		}
 		save_cache(dir, 'bin1', cache_test_entries(10000))
 		assert C.setrlimit(C.RLIMIT_FSIZE, &old) == 0
-		assert !os.exists(path), 'a cut cache was left: ${os.file_size(path)} bytes'
+		assert os.read_file(path)! == 'an earlier cache'
+		assert cache_temp_files(dir) == [], 'a cut temp file was left'
 	}
 }
 
@@ -21761,20 +21768,38 @@ fn test_a_failed_graph_write_leaves_no_file() {
 	assert false, 'a write to a file opened for reading succeeded'
 }
 
-// A cache file that can't be opened for writing (read-only; as root on Linux and
-// macOS it opens anyway, so the test stops there) keeps what it held, as before.
-fn test_a_cache_that_cannot_be_opened_keeps_the_earlier_one() {
+// A temp file that can't be created (a folder has its name) writes nothing: the
+// cache the earlier run wrote stays as it was.
+fn test_a_cache_temp_that_cannot_be_created_keeps_the_earlier_cache() {
 	dir := cache_test_dir('unopened')
 	path := os.join_path(dir, cache_file_name)
 	os.write_file(path, 'an earlier cache')!
-	os.chmod(path, 0o444)!
-	defer {
-		os.chmod(path, 0o644) or {}
-	}
-	if mut f := os.open_append(path) {
-		f.close()
-		return
-	}
+	os.mkdir(os.join_path(dir, '${cache_file_name}.tmp.${os.getpid()}'))!
 	save_cache(dir, 'bin1', cache_test_entries(100))
 	assert os.read_file(path)! == 'an earlier cache'
+}
+
+// A cache that can't be put in place (a folder has the cache's name, which no rename
+// replaces) leaves no temp file beside it.
+fn test_a_cache_that_cannot_be_put_in_place_leaves_no_temp_file() {
+	dir := cache_test_dir('unplaced')
+	path := os.join_path(dir, cache_file_name)
+	os.mkdir(path)!
+	save_cache(dir, 'bin1', cache_test_entries(100))
+	assert os.is_dir(path)
+	assert cache_temp_files(dir) == []
+}
+
+// A save over an earlier cache leaves the new cache, whole, and no temp file beside
+// it. (That the cache file never holds part of the new one is the cut-write test's.)
+fn test_save_cache_replaces_the_earlier_cache_whole() {
+	dir := cache_test_dir('replace')
+	path := os.join_path(dir, cache_file_name)
+	os.write_file(path, 'an earlier cache')!
+	entries := cache_test_entries(100)
+	save_cache(dir, 'bin1', entries)
+	got := load_cache(dir, 'bin1')
+	assert got.len == entries.len
+	assert got['f3.v'].fr.symbols[0].doc == 'd'.repeat(100)
+	assert cache_temp_files(dir) == []
 }
