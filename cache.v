@@ -132,39 +132,46 @@ fn load_cache(out_dir string, bin_hash string) map[string]CacheEntry {
 // next extract can skip re-parsing whatever hasn't changed — provided a build
 // with the same key is the one running next time (see load_cache).
 //
-// The cache is written to a temp file and then put in place with atomic_replace,
-// as save_graph writes graph.json: load_cache takes a cut line as a whole one, so
-// the cache file must never hold part of a cache, also when the process stops
-// while it writes. When the write fails in any way, the earlier cache stays as it
-// was: it is still right for every file whose hash it holds.
+// It is put in place by publish, as graph.json is: load_cache takes a cut line as a
+// whole one, so the cache file must never hold part of a cache. When the cache cannot
+// be written or put in place, publish's error is dropped (the cache is only an
+// optimization) and the earlier cache stays as it was: it is still right for every
+// file whose hash it holds.
 fn save_cache(out_dir string, bin_hash string, entries []CacheEntry) {
 	if bin_hash == '' {
 		return // don't write a cache load_cache could never trust anyway
 	}
-	path := os.join_path(out_dir, cache_file_name)
-	tmp := '${path}.tmp.${os.getpid()}'
-	// not created: nothing was written
-	mut f := os.create(tmp) or { return }
-	write_cache_to(mut f, bin_hash, entries) or {
-		close_and_remove(mut f, tmp)
-		return
-	}
-	f.close()
-	atomic_replace(tmp, path) or { os.rm(tmp) or {} }
+	publish(os.join_path(out_dir, cache_file_name), CacheBody{
+		bin_hash: bin_hash
+		entries:  entries
+	}) or {}
 }
 
-// write_cache_to writes the cache to `f` one line at a time: joined first, the vlang
-// tree's lines took a 138 MiB block, the kind Boehm can refuse. A failed write stops
-// it and is returned.
-fn write_cache_to(mut f os.File, bin_hash string, entries []CacheEntry) ! {
-	write_cache_piece(mut f, cache_format)!
-	write_cache_piece(mut f, '\nbinary:${bin_hash}')!
+// CacheBody is the cache file, for publish.
+struct CacheBody {
+	bin_hash string
+	entries  []CacheEntry
+}
+
+fn (b CacheBody) write_to(mut f os.File) !u64 {
+	return write_cache_to(mut f, b.bin_hash, b.entries)
+}
+
+// write_cache_to writes the cache to `f` one line at a time, and returns how many
+// bytes it wrote: joined first, the vlang tree's lines took a 138 MiB block, the
+// kind Boehm can refuse. A failed write stops it and is returned.
+fn write_cache_to(mut f os.File, bin_hash string, entries []CacheEntry) !u64 {
+	mut wrote := write_cache_piece(mut f, cache_format)!
+	wrote += write_cache_piece(mut f, '\nbinary:${bin_hash}')!
 	for e in entries {
 		stale_flag := if e.stale { '1' } else { '0' }
-		write_cache_piece(mut f, '\n${e.rel}\t${e.hash}\t${stale_flag}\t${encode_file_result(e.fr)}')!
+		wrote += write_cache_piece(mut f, '\n${e.rel}\t${e.hash}\t${stale_flag}\t${encode_file_result(e.fr)}')!
 	}
+	return wrote
 }
 
-fn write_cache_piece(mut f os.File, s string) ! {
+// write_cache_piece writes `s` to `f` and returns its length.
+fn write_cache_piece(mut f os.File, s string) !u64 {
 	unsafe { f.write_full_buffer(s.str, uint(s.len))! }
+	return u64(s.len)
 }

@@ -24,16 +24,93 @@ import time
 //
 // The JSON goes to the temp file graph_json_chunk bytes at a time: built whole,
 // the vlang graph took a 264 MiB block and a 147 MiB copy of it, the kind of
-// block Boehm can refuse (see write_graph_json_to).
+// block Boehm can refuse (see write_graph_json_to). publish writes and places it.
 pub fn save_graph(g Graph, path string) ! {
+	publish(path, GraphBody{ g: g, chunk: graph_json_chunk })!
+}
+
+// FileBody is what publish writes: write_to writes it to `f` and returns how many
+// bytes it wrote. An interface, not a closure: save_cache runs in a -prealloc scope,
+// and the first closure of a run sets up V's closure table where it is made, which
+// inside such a scope is memory the scope frees (graphify#157).
+interface FileBody {
+	write_to(mut f os.File) !u64
+}
+
+// GraphBody is graph.json, written `chunk` bytes at a time.
+struct GraphBody {
+	g     Graph
+	chunk int
+}
+
+fn (b GraphBody) write_to(mut f os.File) !u64 {
+	return write_graph_json_to(b.g, mut f, b.chunk)
+}
+
+// a temp file publish left is removed by a later publish once it is this old: a
+// writer that is still running keeps its file newer than that
+const stale_temp_age = 3600
+
+// publish writes `body` to the file at `path` and puts it in place whole, so that
+// `path` holds either what it held before or all of `body`, also when the process
+// stops while it writes. It writes `<path>.tmp.<pid>`, checks that the file holds
+// the bytes written (File.close drops fclose's result: vlib/os/os_nix.c.v:627,
+// os_windows.c.v:1045), and moves it onto `path` with atomic_replace. When
+// any step fails it removes the temp file and returns the error; `path` is left as
+// it was. First it removes the temp files earlier runs of this account left
+// (remove_stale_temps).
+fn publish(path string, body FileBody) ! {
+	remove_stale_temps(path, u32(os.getuid()))
 	tmp := '${path}.tmp.${os.getpid()}'
-	write_graph_file(g, tmp, graph_json_chunk) or {
-		os.rm(tmp) or {}
+	mut f := os.create(tmp)!
+	wrote := body.write_to(mut f) or {
+		close_and_remove(mut f, tmp)
 		return err
+	}
+	f.close()
+	got := os.file_size(tmp)
+	if got != wrote {
+		os.rm(tmp) or {}
+		return error('${wrote} bytes were written to ${tmp} and ${got} reached it')
 	}
 	atomic_replace(tmp, path) or {
 		os.rm(tmp) or {}
 		return err
+	}
+}
+
+// remove_stale_temps removes the temp files publish left beside `path` in runs that
+// stopped while they wrote: regular files named `<file name>.tmp.<digits>`, last
+// changed over stale_temp_age ago, not this process's, and on Linux and macOS owned by
+// `owner`: a run as root leaves the temps of other accounts. On Windows the owner is
+// not checked: os.getuid is 0 there (vlib/os/os_windows.c.v:1163), and stat's uid is
+// the C runtime's st_uid (os_stat_windows.c.v:61). A link, a folder or any other
+// name is left alone, and a removal that fails is not reported.
+fn remove_stale_temps(path string, owner u32) {
+	dir := os.dir(path)
+	prefix := os.file_name(path) + '.tmp.'
+	own := prefix + os.getpid().str()
+	names := os.ls(dir) or { return }
+	cutoff := time.now().unix() - stale_temp_age
+	for name in names {
+		if !name.starts_with(prefix) || name == own {
+			continue
+		}
+		pid := name[prefix.len..]
+		if pid == '' || !pid.bytes().all(it.is_digit()) {
+			continue
+		}
+		p := os.join_path(dir, name)
+		if os.is_link(p) || !os.is_file(p) || os.file_last_mod_unix(p) >= cutoff {
+			continue
+		}
+		$if !windows {
+			st := os.lstat(p) or { continue }
+			if st.uid != owner {
+				continue
+			}
+		}
+		os.rm(p) or {}
 	}
 }
 
@@ -58,7 +135,8 @@ const replace_wait = 2 * time.second
 // `dst` can ever observe a state that is neither the old content nor the new
 // content.
 //
-// POSIX `rename()` (what os.rename wraps on non-Windows) already does this.
+// POSIX `rename()` already does this, and refuses a `dst` that is a folder; it is
+// called directly, since os.rename moves `src` into such a folder instead.
 // Windows' C runtime `rename()` instead FAILS outright when `dst` already
 // exists — confirmed empirically here, not assumed from documentation — so
 // plain os.rename would error on every publish after the first one, when
@@ -90,7 +168,11 @@ fn atomic_replace(src string, dst string) ! {
 			time.sleep(20 * time.millisecond)
 		}
 	} $else {
-		os.rename(src, dst)!
+		// rename() itself, not os.rename: os.rename moves `src` into `dst` when `dst` is
+		// a folder (vlib/os/os.c.v:322), which would report a publish that did not happen
+		if C.rename(&char(src.str), &char(dst.str)) != 0 {
+			return error('failed to publish ${dst} (rename: ${os.posix_get_error_msg(C.errno)})')
+		}
 	}
 }
 
@@ -155,6 +237,8 @@ mut:
 	file &os.File = unsafe { nil }
 	// peak is the most `sb` held at a spill, so a test can see the bound hold
 	peak int
+	// written is how many bytes spill wrote to the file
+	written u64
 }
 
 // spill writes what `sb` holds to the file and empties it, once it holds `chunk`
@@ -163,28 +247,12 @@ fn (mut o JsonOut) spill(all bool) ! {
 	if o.sb.len > o.peak {
 		o.peak = o.sb.len
 	}
-	if isnil(o.file) || o.sb.len == 0 || (!all && o.sb.len < o.chunk) {
+	if isnil(o.file) || (!all && o.sb.len < o.chunk) {
 		return
 	}
 	unsafe { o.file.write_full_buffer(o.sb.data, uint(o.sb.len))! }
+	o.written += u64(o.sb.len)
 	o.sb.go_back_to(0)
-}
-
-// write_graph_file writes graph.json to `path` (created or truncated), `chunk`
-// bytes at a time, and closes it. A failed write is returned and leaves no file.
-fn write_graph_file(g Graph, path string, chunk int) ! {
-	mut f := os.create(path)!
-	write_graph_and_close(g, mut f, path, chunk)!
-}
-
-// write_graph_and_close writes graph.json to `f`, the file at `path`, and closes it.
-// A failed write is returned, after the file is closed and removed.
-fn write_graph_and_close(g Graph, mut f os.File, path string, chunk int) ! {
-	write_graph_json_to(g, mut f, chunk) or {
-		close_and_remove(mut f, path)
-		return err
-	}
-	f.close()
 }
 
 // close_and_remove closes `f`, the file at `path` a write failed on, then removes it.
@@ -196,9 +264,9 @@ fn close_and_remove(mut f os.File, path string) {
 }
 
 // write_graph_json_to writes graph.json to `f`, holding at most about `chunk`
-// bytes (more only while one symbol or edge is longer). A failed write stops it
-// and is returned.
-fn write_graph_json_to(g Graph, mut f os.File, chunk int) ! {
+// bytes (more only while one symbol or edge is longer), and returns how many bytes
+// it wrote. A failed write stops it and is returned.
+fn write_graph_json_to(g Graph, mut f os.File, chunk int) !u64 {
 	mut o := JsonOut{
 		chunk: chunk
 		sb:    strings.new_builder(chunk + 4096)
@@ -206,6 +274,7 @@ fn write_graph_json_to(g Graph, mut f os.File, chunk int) ! {
 	}
 	write_graph_json(g, mut o)!
 	o.spill(true)!
+	return o.written
 }
 
 // write_graph_json writes compact JSON for the graph into `o`, which it spills
