@@ -735,6 +735,39 @@ fn test_a_project_worktree_extracted_while_the_app_starts_is_its_project() {
 	})
 }
 
+// A worktree of a project whose first extract is still running when new_app has read
+// the base is served from the project's own graph, under that file's stamp: the
+// worktree's store has no graph yet.
+fn test_a_project_worktree_still_extracting_is_served_from_the_project() {
+	fx := folder_fixture('stamp project worktree running')
+	cli := build_cli()
+	defer {
+		os.rmdir_all(fx.dir) or {}
+	}
+	projects := os.join_path(fx.dir, 'projects')
+	os.mkdir_all(projects) or { panic(err) }
+	os.cp_all(os.dir(fx.cfg.graph_path), os.join_path(projects, 'main'), true) or { panic(err) }
+	// a base of 5 files is read in about 0.03 s, and the extract takes over a second
+	cfg := Config{
+		graph_path:   worktree_race_base(fx, 5)
+		projects_dir: projects
+		base_root:    os.join_path(fx.dir, 'big')
+	}
+	stores := os.join_path(fx.dir, 'stores')
+	with_cli(cli, stores, fn [fx, cfg, stores] () {
+		mut app := new_app(cfg, fx.wt, &BaseCache{}) or { panic(err) }
+		defer {
+			app.wait_extract(30 * time.second)
+		}
+		project := os.join_path(cfg.projects_dir, 'main', 'graph.json')
+		assert app.wt.graph == project
+		assert !app.wt.ready && app.wt.running, 'the extract was done before new_app had read a base of 5 files'
+		assert !os.exists(os.join_path(graphify.worktree_store(stores, fx.wt), 'graph.json'))
+		assert app.project_path == project
+		assert app.project_stamp == file_stamp(project)
+	})
+}
+
 // folder_fixture is a directory with a project `main` in git, with the graph of it in
 // `out`, and a worktree of it, `wt`, whose `helper` is another: `from_main` and
 // `from_wt` tell which of the two a body came from. `git` has a command run.
