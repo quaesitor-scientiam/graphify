@@ -22190,3 +22190,139 @@ fn test_build_index_reserves_one_edge_per_graph_edge() {
 	assert idx.edges.len == 5
 	assert idx.edges.cap == 5
 }
+
+// build_index: copies of one declaration with other builds need either build, and
+// with opposite builds none; a declaration with no build needs none.
+fn test_build_index_joins_the_builds_of_one_declarations_copies() {
+	g := Graph{
+		symbols: [Symbol{ id: 'm.any', name: 'any', kind: .function },
+			Symbol{ id: 'm.two', name: 'two', kind: .function, build: 'linux' },
+			Symbol{ id: 'm.two', name: 'two', kind: .function, build: 'windows' },
+			Symbol{ id: 'm.all', name: 'all', kind: .function, build: 'linux' },
+			Symbol{ id: 'm.all', name: 'all', kind: .function, build: '!linux' }]
+	}
+	idx := g.build_index()
+	assert 'm.any' !in idx.builds
+	assert (idx.builds['m.two'] or { 'none' }) == 'linux || windows'
+	assert 'm.all' !in idx.builds
+}
+
+// build_index: one call made under two builds is made under either; a call made once
+// with no build, or first with none and then with one, is made under every build.
+fn test_build_index_joins_the_builds_of_one_call_made_twice() {
+	g := Graph{
+		symbols: ['a', 'b', 'c', 'd'].map(Symbol{ id: 'm.${it}', name: it, kind: .function })
+		edges:   [Edge{ from: 'm.a', to: 'm.b', kind: .calls, build: 'linux' },
+			Edge{ from: 'm.a', to: 'm.b', kind: .calls, build: 'windows' },
+			Edge{ from: 'm.a', to: 'm.c', kind: .calls },
+			Edge{ from: 'm.a', to: 'm.c', kind: .calls, build: 'linux' },
+			Edge{ from: 'm.a', to: 'm.d', kind: .calls }]
+	}
+	idx := g.build_index()
+	assert (idx.call_builds['m.a\0m.b'] or { 'none' }) == 'linux || windows'
+	assert 'm.a\0m.c' !in idx.call_builds
+	assert 'm.a\0m.d' !in idx.call_builds
+}
+
+// build_index keeps the first of two library copies of an id, and no edge from an id
+// the graph does not declare, to the library or to the project.
+fn test_build_index_keeps_the_first_library_copy_and_no_edge_from_outside() {
+	g := Graph{
+		symbols: [Symbol{ id: 'm.a', name: 'a', kind: .function },
+			Symbol{ id: 'm.b', name: 'b', kind: .function }]
+		edges:   [Edge{ from: 'm.a', to: 'vlib.os.rm', kind: .calls },
+			Edge{ from: 'm.gone', to: 'vlib.os.rm', kind: .calls },
+			Edge{ from: 'm.gone', to: 'm.b', kind: .calls },
+			Edge{ from: 'm.a', to: 'm.b', kind: .calls }]
+		library: Library{
+			symbols: [
+				Symbol{ id: 'vlib.os.rm', name: 'rm', kind: .function, file: 'vlib/os/first.v' },
+				Symbol{ id: 'vlib.os.rm', name: 'rm', kind: .function, file: 'vlib/os/second.v' },
+			]
+		}
+	}
+	idx := g.build_index()
+	lib := idx.lib_by_id['vlib.os.rm'] or { Symbol{} }
+	assert lib.file == 'vlib/os/first.v'
+	assert edge_names(idx.lib_edges) == ['calls m.a>vlib.os.rm']
+	assert edge_names(idx.edges) == ['calls m.a>m.b']
+}
+
+// disambiguate_ids: an id declared twice in one test file is no collision, and a graph
+// with no collision is left as it is, its defines edges included.
+fn test_disambiguate_ids_leaves_a_graph_whose_copies_share_one_test_file() {
+	mut g := Graph{
+		symbols: [Symbol{ id: 'm', name: 'm', kind: .mod_ },
+			Symbol{ id: 'm.f', name: 'f', kind: .function, file: 'a_test.v', line: 3, parent: 'm' },
+			Symbol{ id: 'm.f', name: 'f', kind: .function, file: 'a_test.v', line: 9, parent: 'm' }]
+		edges:   [Edge{ from: 'm.f', to: 'm.g', kind: .calls, file: 'a_test.v' },
+			Edge{ from: 'm', to: 'm.old', kind: .defines }]
+	}
+	disambiguate_ids(mut g)
+	assert g.symbols.map(it.id) == ['m', 'm.f', 'm.f']
+	assert edge_names(g.edges) == ['calls m.f>m.g', 'defines m>m.old']
+}
+
+// disambiguate_ids: a renamed struct takes its fields with it (a field whose id does
+// not start with the struct's keeps its id) and its embeds edges, not a method of its
+// own whose id does not collide.
+fn test_disambiguate_ids_moves_a_renamed_structs_fields_and_embeds_only() {
+	mut g := Graph{
+		symbols: [
+			Symbol{ id: 'm.S', name: 'S', kind: .struct_, file: 'a_test.v', parent: 'm' },
+			Symbol{ id: 'm.S', name: 'S', kind: .struct_, file: 'b_test.v', parent: 'm' },
+			Symbol{ id: 'm.S.x', name: 'x', kind: .field, file: 'a_test.v', parent: 'm.S' },
+			Symbol{ id: 'odd.y', name: 'y', kind: .field, file: 'a_test.v', parent: 'm.S' },
+			Symbol{ id: 'm.S.run', name: 'run', kind: .method, file: 'a_test.v', parent: 'm.S' },
+		]
+		edges:   [Edge{ from: 'm.S', to: 'm.T', kind: .embeds, file: 'a_test.v' }]
+	}
+	disambiguate_ids(mut g)
+	assert g.symbols.map('${it.id} ${it.parent}') == ['m.S@a_test.v m', 'm.S@b_test.v m',
+		'm.S@a_test.v.x m.S@a_test.v', 'odd.y m.S@a_test.v', 'm.S.run m.S']
+	assert g.edges.filter(it.kind == .embeds).map(it.from) == ['m.S@a_test.v']
+}
+
+// resolve_initializer_callers moves an initializer's edge to the constant, global or
+// field declared at its site, and drops one naming any other kind of declaration.
+fn test_resolve_initializer_callers_takes_only_constants_globals_and_fields() {
+	mut g := Graph{
+		symbols: [
+			Symbol{ id: 'm.k', name: 'k', kind: .constant, file: 'a.v', line: 2 },
+			Symbol{ id: 'm.f', name: 'f', kind: .function, file: 'a.v', line: 5 },
+		]
+		edges:   [
+			Edge{ from: initializer_from(.constant, 'a.v', 2, 'k'), to: 'm.x', kind: .calls },
+			Edge{ from: initializer_from(.function, 'a.v', 5, 'f'), to: 'm.y', kind: .calls },
+		]
+	}
+	resolve_initializer_callers(mut g)
+	assert edge_names(g.edges) == ['calls m.k>m.x']
+}
+
+// An extract records no text hash for a file it could not read.
+fn test_an_extract_records_no_hash_for_a_file_it_cannot_read() {
+	root := write_tree('unreadable', {
+		'a.v': 'module m\n\npub fn alpha() {}\n'
+		'b.v': 'module m\n\npub fn beta() {}\n'
+	})
+	b := os.join_path(root, 'b.v')
+	defer {
+		$if windows {
+			os.exec(['icacls', b, '/remove:d', '*S-1-1-0'])
+		}
+		os.rmdir_all(root) or {}
+	}
+	$if windows {
+		// Everyone may not read it
+		r := os.exec(['icacls', b, '/deny', '*S-1-1-0:(R)'])
+		assert r.exit_code == 0, r.output
+	} $else {
+		// a link to nothing, which root can't read either
+		os.rm(b) or { panic(err) }
+		os.symlink(os.join_path(root, 'gone'), b) or { panic(err) }
+	}
+	assert (os.read_file(b) or { '' }) == '', 'the test could not make b.v unreadable'
+	g, _ := build_graph_resilient(root, '', scratch_dir('unreadable_out'))
+	assert g.file_hashes.keys() == ['a.v']
+}
