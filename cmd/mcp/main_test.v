@@ -445,13 +445,13 @@ fn test_a_lookup_waits_for_the_extract_when_the_graph_served_is_from_before_an_u
 	path := os.join_path(store, 'graph.json')
 	mut app := new_app(Config{ graph_path: path }, dir, &BaseCache{}) or { panic(err) }
 	app.wt = Worktree{
-		graph:    path
-		root:     src
-		path:     path
-		ready:    true
-		running:  true
-		stale:    true
-		done:     chan string{cap: 1}
+		graph:   path
+		root:    src
+		path:    path
+		ready:   true
+		running: true
+		stale:   true
+		done:    chan string{cap: 1}
 	}
 	// the extract publishes the worktree's graph as it is now, with helper moved down
 	os.write_file(lib, 'module lib\n\nfn first() {}\n\npub fn helper() int {\n\treturn 1\n}\n') or {
@@ -493,6 +493,279 @@ fn test_a_graph_from_before_an_update_is_waited_for_once() {
 	started := time.now()
 	app.wait_stale(5 * time.second)
 	assert time.since(started) < time.second
+}
+
+// write_big_tree writes `files` files of 250 functions each to `src`, module `big`:
+// a tree whose graph takes long to read.
+fn write_big_tree(src string, files int) {
+	os.mkdir_all(src) or { panic(err) }
+	for i in 0 .. files {
+		mut sb := []string{}
+		sb << 'module big\n'
+		for j in 0 .. 250 {
+			sb << 'pub fn f_${i}_${j}(a int) int {\n\treturn f_${i}_${(j + 1) % 250}(a)\n}\n'
+		}
+		os.write_file(os.join_path(src, 'f${i}.v'), sb.join('\n')) or { panic(err) }
+	}
+}
+
+// stamp_race_fixture makes `dir`, a new folder (as the tests of graphify_test.v make
+// theirs, so that it never removes what it did not make), and writes under it a large graph at `dir/graphs/g/graph.json`,
+// taken from `dir/src`, and the graph an extract would publish over it at
+// `dir/next/graph.json`: the same, and `marker`. It returns the two paths. The
+// graph is large, so that reading it outlasts the 200 ms after which
+// publish_after replaces it.
+fn stamp_race_fixture(dir string) (string, string) {
+	os.mkdir(dir, mode: 0o700) or { panic(err) }
+	src := os.join_path(dir, 'src')
+	write_big_tree(src, 80)
+	graph := os.join_path(dir, 'graphs', 'g')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), graph,
+		graphify.ExtractReport{}) or { panic(err) }
+	os.write_file(os.join_path(src, 'marker.v'), 'module big\n\npub fn marker() {}\n') or {
+		panic(err)
+	}
+	next := os.join_path(dir, 'next')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), next,
+		graphify.ExtractReport{}) or { panic(err) }
+	return os.join_path(graph, 'graph.json'), os.join_path(next, 'graph.json')
+}
+
+// publish_after puts `next` in place of `published` after 200 ms, as an extract
+// publishes a graph (graphify.atomic_replace, which this module cannot call). On
+// Windows os.rename does not replace a file, and the old one cannot be removed while
+// new_app has it open, so the removal is tried again: the new graph lands once
+// new_app has read the file, while it decodes what it read.
+fn publish_after(next string, published string) {
+	time.sleep(200 * time.millisecond)
+	$if windows {
+		deadline := time.now().add(30 * time.second)
+		for {
+			os.rm(published) or {
+				if time.now() < deadline {
+					time.sleep(10 * time.millisecond)
+					continue
+				}
+				panic(err)
+			}
+			break
+		}
+	}
+	os.rename(next, published) or { panic(err) }
+}
+
+// assert_served_next asserts that `app` was made from the graph from before
+// (new_app read it before it was replaced, so the race the test is about happened)
+// and that the next lookup answers from the graph published meanwhile.
+fn assert_served_next(mut app App) {
+	args := '{"node":"marker"}'
+	before, _ := tool_text('get_node', json2.decode[json2.Any](args) or { panic(err) }.as_map(),
+		app.served)
+	assert before.starts_with('no symbol matches: '), 'the new graph was published before new_app read the old one: no race to test; make the graph larger'
+	text, is_error := app.answer('get_node', args)
+	assert !is_error
+	assert text.contains('fn marker'), text
+}
+
+// A project's graph.json replaced while new_app reads it, as a worktree's extract that
+// ends first publishes one, is served on the next lookup: the App does not keep the old
+// graph under the new file's stamp. With `src_dir` set, new_app looks for no worktree
+// (git), so that it starts the read at once.
+fn test_a_project_graph_published_while_the_app_reads_it_is_served_next() {
+	dir := os.join_path(os.real_path(os.temp_dir()), 'gf stamp race project ${os.getpid()} ${time.now().unix_micro()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	graph, next := stamp_race_fixture(dir)
+	base_src := os.join_path(dir, 'base')
+	os.mkdir_all(base_src) or { panic(err) }
+	os.write_file(os.join_path(base_src, 'b.v'), 'module b\n\npub fn base_fn() {}\n') or {
+		panic(err)
+	}
+	base_out := os.join_path(dir, 'base_out')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: base_src }), base_out,
+		graphify.ExtractReport{}) or { panic(err) }
+	publish := spawn publish_after(next, graph)
+	mut app := new_app(Config{
+		graph_path:   os.join_path(base_out, 'graph.json')
+		projects_dir: os.join_path(dir, 'graphs')
+		src_dir:      base_src
+		base_root:    base_src
+	}, os.join_path(dir, 'src'), &BaseCache{}) or { panic(err) }
+	publish.wait()
+	assert app.project_path == graph
+	assert_served_next(mut app)
+}
+
+// The same for the base graph, as a V worktree's extract publishes it: replaced while
+// new_app reads it, it is served on the next lookup.
+fn test_a_base_graph_published_while_the_app_reads_it_is_served_next() {
+	dir := os.join_path(os.real_path(os.temp_dir()), 'gf stamp race base ${os.getpid()} ${time.now().unix_micro()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	graph, next := stamp_race_fixture(dir)
+	src := os.join_path(dir, 'src')
+	publish := spawn publish_after(next, graph)
+	mut app := new_app(Config{
+		graph_path: graph
+		src_dir:    src
+	}, src, &BaseCache{}) or { panic(err) }
+	publish.wait()
+	assert app.project_path == ''
+	assert_served_next(mut app)
+}
+
+// worktree_race_base writes a graph of `files` files under `fx.dir` and returns its
+// graph.json. race_base_files says how many make reading it outlast a worktree's
+// extract, so that the extract new_app starts is done before new_app has read the base.
+fn worktree_race_base(fx FolderFixture, files int) string {
+	src := os.join_path(fx.dir, 'big')
+	write_big_tree(src, files)
+	out := os.join_path(fx.dir, 'big_out')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), out,
+		graphify.ExtractReport{}) or { panic(err) }
+	return os.join_path(out, 'graph.json')
+}
+
+// race_base_files times the extract new_app would start for `dir` under `cfg`, and a
+// read of `base`, written with `files` files, as new_app reads it. It returns how many
+// files make that read take twice as long as the extract, at least `files` and
+// at most 4000. The extract's store is removed again, so that the App the test starts
+// extracts afresh. Call it inside with_cli. On a Mac the extract took 1.7 s and the
+// read of 200 files 2.7 to 3.5 s; on Windows the extract outlasted that read.
+fn race_base_files(cfg Config, dir string, stores string, base string, files int) int {
+	project := graphify.project_for(cfg.projects_dir, dir, cfg.base_root) or { '' }
+	mut sw := time.new_stopwatch()
+	mut wt := start_worktree(cfg.projects_dir, dir, project, cfg.graph_path, cfg.base_root)
+	assert wt.running, 'no extract was started to time'
+	select {
+		msg := <-wt.done {
+			assert msg == '', 'the timed extract failed: ${msg}'
+		}
+		120 * time.second {
+			assert false, 'the timed extract did not end in 120 s'
+		}
+	}
+	extract_s := sw.elapsed().seconds()
+	os.rmdir_all(graphify.worktree_store(stores, dir)) or { panic(err) }
+	sw.restart()
+	mut c := BaseCache{}
+	c.get(base, '') or { panic(err) }
+	read_s := sw.elapsed().seconds()
+	mut need := files
+	if read_s < 2 * extract_s {
+		need = int(f64(files) * 2 * extract_s / read_s) + 1
+		if need > 4000 {
+			need = 4000
+		}
+	}
+	eprintln('race_base_files: extract ${extract_s:.2f} s, read of ${files} files ${read_s:.2f} s: ${need} files')
+	return need
+}
+
+// A V worktree whose first extract ends while new_app reads the base graph is served
+// from its own graph at once, under that graph's stamp, as the base and not as a
+// project, with the extract's outcome taken.
+fn test_a_v_worktree_extracted_while_the_app_starts_is_its_base() {
+	fx := folder_fixture('stamp v worktree')
+	cli := build_cli()
+	defer {
+		os.rmdir_all(fx.dir) or {}
+	}
+	// the checkout's graph, as large as it must be to be read slowly
+	os.cp(worktree_race_base(fx, 200), fx.cfg.graph_path) or { panic(err) }
+	stores := os.join_path(fx.dir, 'stores')
+	with_cli(cli, stores, fn [fx, stores] () {
+		files := race_base_files(fx.cfg, fx.wt, stores, fx.cfg.graph_path, 200)
+		if files > 200 {
+			os.cp(worktree_race_base(fx, files), fx.cfg.graph_path) or { panic(err) }
+		}
+		app := new_app(fx.cfg, fx.wt, &BaseCache{}) or { panic(err) }
+		store_graph := os.join_path(graphify.worktree_store(stores, fx.wt), 'graph.json')
+		assert app.wt.graph == fx.cfg.graph_path
+		assert app.base_path == store_graph, 'the extract was not done when new_app had read the base: make the base larger'
+		assert app.wt.ready && !app.wt.running
+		assert app.stamp == file_stamp(store_graph)
+		assert app.project_path == '' && app.project_stamp == ''
+	})
+}
+
+// A worktree of a project whose first extract ends while new_app reads the base graph
+// is served as the project, over the V tree's base, under each file's own stamp; and
+// a second App there, with the worktree's graph ready, keeps that base too.
+fn test_a_project_worktree_extracted_while_the_app_starts_is_its_project() {
+	fx := folder_fixture('stamp project worktree')
+	cli := build_cli()
+	defer {
+		os.rmdir_all(fx.dir) or {}
+	}
+	base := worktree_race_base(fx, 200)
+	// the checkout's graph as a project's, over a base of another tree
+	projects := os.join_path(fx.dir, 'projects')
+	os.mkdir_all(projects) or { panic(err) }
+	os.cp_all(os.dir(fx.cfg.graph_path), os.join_path(projects, 'main'), true) or { panic(err) }
+	cfg := Config{
+		graph_path:   base
+		projects_dir: projects
+		base_root:    os.join_path(fx.dir, 'big')
+	}
+	stores := os.join_path(fx.dir, 'stores')
+	with_cli(cli, stores, fn [fx, cfg, stores] () {
+		files := race_base_files(cfg, fx.wt, stores, cfg.graph_path, 200)
+		if files > 200 {
+			worktree_race_base(fx, files)
+		}
+		store_graph := os.join_path(graphify.worktree_store(stores, fx.wt), 'graph.json')
+		mut app := new_app(cfg, fx.wt, &BaseCache{}) or { panic(err) }
+		assert app.wt.graph == os.join_path(cfg.projects_dir, 'main', 'graph.json')
+		assert app.wt.ready && !app.wt.running, 'the extract was not done when new_app had read the base: make the base larger'
+		assert app.base_path == cfg.graph_path
+		assert app.stamp == file_stamp(cfg.graph_path)
+		assert app.project_path == store_graph
+		assert app.project_stamp == file_stamp(store_graph)
+		// the worktree's graph is there now: another App starts from it as the project
+		mut again := new_app(cfg, fx.wt, &BaseCache{}) or { panic(err) }
+		defer {
+			again.wait_extract(30 * time.second)
+		}
+		assert again.base_path == cfg.graph_path
+		assert again.project_path == store_graph
+		assert again.project_stamp == file_stamp(store_graph)
+	})
+}
+
+// A worktree of a project whose first extract is still running when new_app has read
+// the base is served from the project's own graph, under that file's stamp: the
+// worktree's store has no graph yet.
+fn test_a_project_worktree_still_extracting_is_served_from_the_project() {
+	fx := folder_fixture('stamp project worktree running')
+	cli := build_cli()
+	defer {
+		os.rmdir_all(fx.dir) or {}
+	}
+	projects := os.join_path(fx.dir, 'projects')
+	os.mkdir_all(projects) or { panic(err) }
+	os.cp_all(os.dir(fx.cfg.graph_path), os.join_path(projects, 'main'), true) or { panic(err) }
+	// a base of 5 files is read in about 0.03 s, and the extract takes over a second
+	cfg := Config{
+		graph_path:   worktree_race_base(fx, 5)
+		projects_dir: projects
+		base_root:    os.join_path(fx.dir, 'big')
+	}
+	stores := os.join_path(fx.dir, 'stores')
+	with_cli(cli, stores, fn [fx, cfg, stores] () {
+		mut app := new_app(cfg, fx.wt, &BaseCache{}) or { panic(err) }
+		defer {
+			app.wait_extract(30 * time.second)
+		}
+		project := os.join_path(cfg.projects_dir, 'main', 'graph.json')
+		assert app.wt.graph == project
+		assert !app.wt.ready && app.wt.running, 'the extract was done before new_app had read a base of 5 files'
+		assert !os.exists(os.join_path(graphify.worktree_store(stores, fx.wt), 'graph.json'))
+		assert app.project_path == project
+		assert app.project_stamp == file_stamp(project)
+	})
 }
 
 // folder_fixture is a directory with a project `main` in git, with the graph of it in
@@ -582,7 +855,8 @@ fn testsuite_end() {
 
 fn test_a_folder_is_one_full_local_path() {
 	mut all_bad := ['', ' ', 'lib', '..\\lib', 'C:lib', 'C:', '\\lib', '\\\\server\\share', '\\\\?\\C:\\lib',
-		'1:\\lib', 'ab\\lib', '\\\\.\\C:\\lib', '\\\\?\\UNC\\server\\share', '\\\\?\\Volume{b75e}\\x', 'NUL']
+		'1:\\lib', 'ab\\lib', '\\\\.\\C:\\lib', '\\\\?\\UNC\\server\\share', '\\\\?\\Volume{b75e}\\x',
+		'NUL']
 	// each form of Microsoft's "File path formats" but the drive and root one
 	if os.user_os() == 'windows' {
 		all_bad << ['/lib', '//server/share', '//?/C:/lib', '/\\server\\share']
@@ -673,8 +947,7 @@ fn test_a_folder_is_covered_by_the_root_of_the_graph_that_holds_it() {
 		'none':  ''
 	} {
 		os.mkdir_all(os.join_path(projects, name)) or { panic(err) }
-		os.write_file(os.join_path(projects, name, 'manifest.json'), '{"root":"${root.replace('\\',
-			'\\\\')}"}') or { panic(err) }
+		os.write_file(os.join_path(projects, name, 'manifest.json'), '{"root":"${root.replace('\\', '\\\\')}"}') or { panic(err) }
 		os.write_file(os.join_path(projects, name, 'graph.json'), '{}') or { panic(err) }
 	}
 	mut listed := roots_text(stored).all_after('worktrees: ').split(', ')
@@ -865,14 +1138,14 @@ fn test_a_change_made_while_a_named_worktree_is_extracted_is_waited_for() {
 	// an extract that is done, of the worktree before its last change; the cli it
 	// would extract again with is not there, so that extract fails
 	app.wt = Worktree{
-		graph:    fx.cfg.graph_path
-		root:     fx.main
-		path:     fx.cfg.graph_path
-		cli:      os.join_path(fx.dir, 'no cli')
-		ready:    true
-		running:  true
-		state:    'before the change'
-		done:     chan string{cap: 1}
+		graph:   fx.cfg.graph_path
+		root:    fx.main
+		path:    fx.cfg.graph_path
+		cli:     os.join_path(fx.dir, 'no cli')
+		ready:   true
+		running: true
+		state:   'before the change'
+		done:    chan string{cap: 1}
 	}
 	app.wt.done <- ''
 	text, is_error := app.answer_for(fx.main, 0, 'get_body', body_args(fx.main))

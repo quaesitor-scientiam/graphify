@@ -224,21 +224,29 @@ fn new_app(cfg Config, dir string, bases &BaseCache) !&App {
 	if cfg.src_dir == '' {
 		wt = start_worktree(cfg.projects_dir, dir, project_path, cfg.graph_path, cfg.base_root)
 	}
+	// Each graph.json's stamp is taken before it is read: one an extract replaces
+	// while it is read then differs from the stamp, and refresh reads it again. A
+	// stamp taken after the read would be the new file's, and the old graph read
+	// would be served until the file changed once more.
 	mut b := unsafe { bases }
 	mut base_path := if wt.ready && wt.graph == cfg.graph_path { wt.path } else { cfg.graph_path }
+	mut stamp := file_stamp(base_path)
 	mut base := b.get(base_path, if base_path == cfg.graph_path { cfg.src_dir } else { '' }) or {
 		return error('cannot load ${base_path}: ${err}')
 	}
 	if wt.poll() && wt.graph == cfg.graph_path {
+		wt_stamp := file_stamp(wt.path)
 		if g := b.get(wt.path, '') {
 			base = g
 			base_path = wt.path
+			stamp = wt_stamp
 		}
 	}
 	if wt.ready && wt.graph != cfg.graph_path {
 		project_path = wt.path
 	}
 	// mtime has one-second resolution, so the size is compared as well
+	project_stamp := if project_path != '' { file_stamp(project_path) } else { '' }
 	served := serve(base, project_path)
 	return &App{
 		Config:        cfg
@@ -249,8 +257,8 @@ fn new_app(cfg Config, dir string, bases &BaseCache) !&App {
 		base:          base
 		base_path:     base_path
 		served:        served
-		stamp:         file_stamp(base_path)
-		project_stamp: if project_path != '' { file_stamp(project_path) } else { '' }
+		stamp:         stamp
+		project_stamp: project_stamp
 		note:          notes(base_path, project_path, served, cfg.cli)
 		note_at:       time.now().unix()
 		used_at:       time.now().unix()
