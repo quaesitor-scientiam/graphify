@@ -74,7 +74,10 @@ pub fn (mut g Graph) cache_index() {
 
 fn (g Graph) build_index() Index {
 	mut idx := Index{
-		mods: g.base.mods
+		mods:  g.base.mods
+		// at most one per edge: one block, where doubling up to it took up to 256 MiB
+		// for the vlang graph
+		edges: []Edge{cap: g.edges.len}
 	}
 	if !isnil(g.base.under) {
 		idx.under = g.base.under.index_cache

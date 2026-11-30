@@ -21,15 +21,96 @@ import time
 // file's name includes this process's pid so two extracts racing on the same
 // `path` never collide on the temp file itself (only one of them wins the
 // final publish; the loser's own write is otherwise undisturbed).
+//
+// The JSON goes to the temp file graph_json_chunk bytes at a time: built whole,
+// the vlang graph took a 264 MiB block and a 147 MiB copy of it, the kind of
+// block Boehm can refuse (see write_graph_json_to). publish writes and places it.
 pub fn save_graph(g Graph, path string) ! {
+	publish(path, GraphBody{ g: g, chunk: graph_json_chunk })!
+}
+
+// FileBody is what publish writes: write_to writes it to `f` and returns how many
+// bytes it wrote. An interface, not a closure: save_cache runs in a -prealloc scope,
+// and the first closure of a run sets up V's closure table where it is made, which
+// inside such a scope is memory the scope frees (graphify#157).
+interface FileBody {
+	write_to(mut f os.File) !u64
+}
+
+// GraphBody is graph.json, written `chunk` bytes at a time.
+struct GraphBody {
+	g     Graph
+	chunk int
+}
+
+fn (b GraphBody) write_to(mut f os.File) !u64 {
+	return write_graph_json_to(b.g, mut f, b.chunk)
+}
+
+// a temp file publish left is removed by a later publish once it is this old: a
+// writer that is still running keeps its file newer than that
+const stale_temp_age = 3600
+
+// publish writes `body` to the file at `path` and puts it in place whole, so that
+// `path` holds either what it held before or all of `body`, also when the process
+// stops while it writes. It writes `<path>.tmp.<pid>`, checks that the file holds
+// the bytes written (File.close drops fclose's result: vlib/os/os_nix.c.v:627,
+// os_windows.c.v:1045), and moves it onto `path` with atomic_replace. When
+// any step fails it removes the temp file and returns the error; `path` is left as
+// it was. First it removes the temp files earlier runs of this account left
+// (remove_stale_temps).
+fn publish(path string, body FileBody) ! {
+	remove_stale_temps(path, u32(os.getuid()))
 	tmp := '${path}.tmp.${os.getpid()}'
-	os.write_file(tmp, graph_to_json(g)) or {
-		os.rm(tmp) or {}
+	mut f := os.create(tmp)!
+	wrote := body.write_to(mut f) or {
+		close_and_remove(mut f, tmp)
 		return err
+	}
+	f.close()
+	got := os.file_size(tmp)
+	if got != wrote {
+		os.rm(tmp) or {}
+		return error('${wrote} bytes were written to ${tmp} and ${got} reached it')
 	}
 	atomic_replace(tmp, path) or {
 		os.rm(tmp) or {}
 		return err
+	}
+}
+
+// remove_stale_temps removes the temp files publish left beside `path` in runs that
+// stopped while they wrote: regular files named `<file name>.tmp.<digits>`, last
+// changed over stale_temp_age ago, not this process's, and on Linux and macOS owned by
+// `owner`: a run as root leaves the temps of other accounts. On Windows the owner is
+// not checked: os.getuid is 0 there (vlib/os/os_windows.c.v:1163), and stat's uid is
+// the C runtime's st_uid (os_stat_windows.c.v:61). A link, a folder or any other
+// name is left alone, and a removal that fails is not reported.
+fn remove_stale_temps(path string, owner u32) {
+	dir := os.dir(path)
+	prefix := os.file_name(path) + '.tmp.'
+	own := prefix + os.getpid().str()
+	names := os.ls(dir) or { return }
+	cutoff := time.now().unix() - stale_temp_age
+	for name in names {
+		if !name.starts_with(prefix) || name == own {
+			continue
+		}
+		pid := name[prefix.len..]
+		if pid == '' || !pid.bytes().all(it.is_digit()) {
+			continue
+		}
+		p := os.join_path(dir, name)
+		if os.is_link(p) || !os.is_file(p) || os.file_last_mod_unix(p) >= cutoff {
+			continue
+		}
+		$if !windows {
+			st := os.lstat(p) or { continue }
+			if st.uid != owner {
+				continue
+			}
+		}
+		os.rm(p) or {}
 	}
 }
 
@@ -54,7 +135,8 @@ const replace_wait = 2 * time.second
 // `dst` can ever observe a state that is neither the old content nor the new
 // content.
 //
-// POSIX `rename()` (what os.rename wraps on non-Windows) already does this.
+// POSIX `rename()` already does this, and refuses a `dst` that is a folder; it is
+// called directly, since os.rename moves `src` into such a folder instead.
 // Windows' C runtime `rename()` instead FAILS outright when `dst` already
 // exists — confirmed empirically here, not assumed from documentation — so
 // plain os.rename would error on every publish after the first one, when
@@ -86,7 +168,11 @@ fn atomic_replace(src string, dst string) ! {
 			time.sleep(20 * time.millisecond)
 		}
 	} $else {
-		os.rename(src, dst)!
+		// rename() itself, not os.rename: os.rename moves `src` into `dst` when `dst` is
+		// a folder (vlib/os/os.c.v:322), which would report a publish that did not happen
+		if C.rename(&char(src.str), &char(dst.str)) != 0 {
+			return error('failed to publish ${dst} (rename: ${os.posix_get_error_msg(C.errno)})')
+		}
 	}
 }
 
@@ -138,86 +224,141 @@ fn read_graph_file(path string) !string {
 	return os.read_file(path)!
 }
 
-// graph_to_json manually builds compact JSON for the graph. Every field write
-// goes through write_string/write_u8/write_decimal (all allocation-free) to
-// avoid string interpolation, which allocates a fresh string per call.
-fn graph_to_json(g Graph) string {
-	mut sb := strings.new_builder(g.symbols.len * 120 + g.edges.len * 60)
-	sb.write_string('{"root":')
-	write_json_str(mut sb, g.root)
-	sb.write_string(',"roots":{')
+// graph_json_chunk is how many bytes of graph.json save_graph holds before it
+// writes them out.
+const graph_json_chunk = 4 * 1024 * 1024
+
+// JsonOut is where write_graph_json puts the JSON: `sb`, which spill empties into
+// `file` once it holds `chunk` bytes. Without a file it keeps everything.
+struct JsonOut {
+	chunk int
+mut:
+	sb   strings.Builder
+	file &os.File = unsafe { nil }
+	// peak is the most `sb` held at a spill, so a test can see the bound hold
+	peak int
+	// written is how many bytes spill wrote to the file
+	written u64
+}
+
+// spill writes what `sb` holds to the file and empties it, once it holds `chunk`
+// bytes, or at all with `all`. Without a file it does nothing.
+fn (mut o JsonOut) spill(all bool) ! {
+	if o.sb.len > o.peak {
+		o.peak = o.sb.len
+	}
+	if isnil(o.file) || (!all && o.sb.len < o.chunk) {
+		return
+	}
+	unsafe { o.file.write_full_buffer(o.sb.data, uint(o.sb.len))! }
+	o.written += u64(o.sb.len)
+	o.sb.go_back_to(0)
+}
+
+// close_and_remove closes `f`, the file at `path` a write failed on, then removes it.
+// Closed first: Windows can't remove a file that is open. A removal that fails is not
+// reported, and leaves the cut file.
+fn close_and_remove(mut f os.File, path string) {
+	f.close()
+	os.rm(path) or {}
+}
+
+// write_graph_json_to writes graph.json to `f`, holding at most about `chunk`
+// bytes (more only while one symbol or edge is longer), and returns how many bytes
+// it wrote. A failed write stops it and is returned.
+fn write_graph_json_to(g Graph, mut f os.File, chunk int) !u64 {
+	mut o := JsonOut{
+		chunk: chunk
+		sb:    strings.new_builder(chunk + 4096)
+		file:  unsafe { &f }
+	}
+	write_graph_json(g, mut o)!
+	o.spill(true)!
+	return o.written
+}
+
+// write_graph_json writes compact JSON for the graph into `o`, which it spills
+// after each symbol and edge. Every field write goes through
+// write_string/write_u8/write_decimal (all allocation-free) to avoid string
+// interpolation, which allocates a fresh string per call.
+fn write_graph_json(g Graph, mut o JsonOut) ! {
+	o.sb.write_string('{"root":')
+	write_json_str(mut o.sb, g.root)
+	o.sb.write_string(',"roots":{')
 	mut ri := 0
 	for label, root in g.roots {
 		if ri > 0 {
-			sb.write_u8(`,`)
+			o.sb.write_u8(`,`)
 		}
-		write_json_str(mut sb, label)
-		sb.write_u8(`:`)
-		write_json_str(mut sb, root)
+		write_json_str(mut o.sb, label)
+		o.sb.write_u8(`:`)
+		write_json_str(mut o.sb, root)
 		ri++
 	}
-	sb.write_string('},"symbols":[')
+	o.sb.write_string('},"symbols":[')
 	for i, s in g.symbols {
 		if i > 0 {
-			sb.write_u8(`,`)
+			o.sb.write_u8(`,`)
 		}
-		write_symbol_json(mut sb, s)
+		write_symbol_json(mut o.sb, s)
+		o.spill(false)!
 	}
-	sb.write_string('],"edges":[')
+	o.sb.write_string('],"edges":[')
 	for i, e in g.edges {
 		if i > 0 {
-			sb.write_u8(`,`)
+			o.sb.write_u8(`,`)
 		}
-		sb.write_string('{"from":')
-		write_json_str(mut sb, e.from)
-		sb.write_string(',"to":')
-		write_json_str(mut sb, e.to)
-		sb.write_string(',"kind":')
-		sb.write_decimal(i64(e.kind))
-		sb.write_string(',"provenance":')
-		sb.write_decimal(i64(e.provenance))
+		o.sb.write_string('{"from":')
+		write_json_str(mut o.sb, e.from)
+		o.sb.write_string(',"to":')
+		write_json_str(mut o.sb, e.to)
+		o.sb.write_string(',"kind":')
+		o.sb.write_decimal(i64(e.kind))
+		o.sb.write_string(',"provenance":')
+		o.sb.write_decimal(i64(e.provenance))
 		if e.lines.len > 0 {
-			sb.write_string(',"lines":[')
+			o.sb.write_string(',"lines":[')
 			for j, l in e.lines {
 				if j > 0 {
-					sb.write_u8(`,`)
+					o.sb.write_u8(`,`)
 				}
-				sb.write_decimal(l)
+				o.sb.write_decimal(l)
 			}
-			sb.write_u8(`]`)
+			o.sb.write_u8(`]`)
 		}
 		if e.build != '' {
-			sb.write_string(',"build":')
-			write_json_str(mut sb, e.build)
+			o.sb.write_string(',"build":')
+			write_json_str(mut o.sb, e.build)
 		}
-		sb.write_u8(`}`)
+		o.sb.write_u8(`}`)
+		o.spill(false)!
 	}
-	sb.write_u8(`]`)
+	o.sb.write_u8(`]`)
 	// only a graph that reads a library has the section, so one without stays
 	// byte for byte as before
 	if g.library.symbols.len > 0 || g.library.roots.len > 0 {
-		sb.write_string(',"library":{"roots":{')
+		o.sb.write_string(',"library":{"roots":{')
 		mut li := 0
 		for label, root in g.library.roots {
 			if li > 0 {
-				sb.write_u8(`,`)
+				o.sb.write_u8(`,`)
 			}
-			write_json_str(mut sb, label)
-			sb.write_u8(`:`)
-			write_json_str(mut sb, root)
+			write_json_str(mut o.sb, label)
+			o.sb.write_u8(`:`)
+			write_json_str(mut o.sb, root)
 			li++
 		}
-		sb.write_string('},"symbols":[')
+		o.sb.write_string('},"symbols":[')
 		for i, s in g.library.symbols {
 			if i > 0 {
-				sb.write_u8(`,`)
+				o.sb.write_u8(`,`)
 			}
-			write_symbol_json(mut sb, s)
+			write_symbol_json(mut o.sb, s)
+			o.spill(false)!
 		}
-		sb.write_string(']}')
+		o.sb.write_string(']}')
 	}
-	sb.write_u8(`}`)
-	return sb.str()
+	o.sb.write_u8(`}`)
 }
 
 // write_symbol_json writes one symbol of graph.json's `symbols` or `library`.

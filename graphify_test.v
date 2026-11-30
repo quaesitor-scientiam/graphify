@@ -3,6 +3,7 @@ module graphify
 import os
 import time
 import x.json2
+import strings
 
 fn C.LockFile(file voidptr, offset_low u32, offset_high u32, bytes_low u32, bytes_high u32) int
 
@@ -21262,4 +21263,1066 @@ fn main() {
 	assert static_calls(g, 'on_lambda').filter(it.contains('show')) == ['p.Aa.show:inferred']
 	assert static_calls(g, 'on_method_lambda').filter(it.contains('show')) == ['p.Aa.show:inferred']
 	assert static_calls(g, 'on_fn_param').filter(it.contains('show')) == ['p.ID.show:inferred']
+}
+
+// edge_names lists each edge as `kind from>to`, in order.
+fn edge_names(edges []Edge) []string {
+	return edges.map('${it.kind} ${it.from}>${it.to}')
+}
+
+fn test_regenerate_defines_rewrites_in_place_when_the_edges_fit() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:     'm.a'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.b'
+			kind:   .function
+			parent: 'm'
+		},
+	]
+	g.edges = [
+		Edge{
+			from: 'm'
+			to:   'old.a'
+			kind: .defines
+		},
+		Edge{
+			from: 'm.a'
+			to:   'm.b'
+			kind: .calls
+		},
+		Edge{
+			from: 'm'
+			to:   'old.b'
+			kind: .defines
+		},
+	]
+	before := voidptr(g.edges.data)
+	regenerate_defines(mut g)
+	assert edge_names(g.edges) == ['calls m.a>m.b', 'defines m>m.a', 'defines m>m.b']
+	// no second array: the copy this replaced took a block of the size Boehm refused on CI
+	assert voidptr(g.edges.data) == before
+}
+
+fn test_regenerate_defines_grows_once_when_the_defines_outnumber_the_edges() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:     'm.a'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.b'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.c'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.d'
+			kind:   .function
+			parent: 'm'
+		},
+	]
+	g.edges = [
+		Edge{
+			from: 'm.a'
+			to:   'm.b'
+			kind: .calls
+		},
+		Edge{
+			from: 'm'
+			to:   'old.a'
+			kind: .defines
+		},
+	]
+	regenerate_defines(mut g)
+	assert edge_names(g.edges) == ['calls m.a>m.b', 'defines m>m.a', 'defines m>m.b',
+		'defines m>m.c', 'defines m>m.d']
+	// one array of the size needed, not one doubled past it
+	assert g.edges.cap == 5
+}
+
+fn test_regenerate_defines_makes_none_for_an_import_or_a_symbol_without_a_parent() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:   'm'
+			kind: .mod_
+		},
+		Symbol{
+			id:     'm.a'
+			kind:   .function
+			parent: 'm'
+		},
+		Symbol{
+			id:     'm.os'
+			kind:   .import_
+			parent: 'm'
+		},
+	]
+	g.edges = [
+		Edge{
+			from: 'm.a'
+			to:   'm.b'
+			kind: .calls
+		},
+		Edge{
+			from: 'm'
+			to:   'old.a'
+			kind: .defines
+		},
+	]
+	before := voidptr(g.edges.data)
+	regenerate_defines(mut g)
+	assert edge_names(g.edges) == ['calls m.a>m.b', 'defines m>m.a']
+	// counted as one, so the kept edge and it fit in the two the array holds
+	assert voidptr(g.edges.data) == before
+}
+
+fn test_keeps_library_edge_drops_only_calls_and_references_with_lines_outside_vmodules() {
+	vlib := 'vlib/os/os.v'
+	call := Edge{
+		kind:  .calls
+		lines: [3]
+	}
+	body_ref := Edge{
+		kind:  .references
+		lines: [4]
+	}
+	sig_ref := Edge{
+		kind: .references
+	}
+	// no other kind has lines today (Edge.lines), but the rule names references only
+	embeds := Edge{
+		kind:  .embeds
+		lines: [5]
+	}
+	assert !keeps_library_edge(call, vlib)
+	assert !keeps_library_edge(body_ref, vlib)
+	assert keeps_library_edge(sig_ref, vlib)
+	assert keeps_library_edge(embeds, vlib)
+	assert keeps_library_edge(call, lib_vmodules_prefix + 'x/x.v')
+	assert keeps_library_edge(body_ref, lib_vmodules_prefix + 'x/x.v')
+}
+
+fn test_disambiguate_ids_renames_edges_in_place() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:     'main.main'
+			name:   'main'
+			kind:   .function
+			parent: 'main'
+			file:   'a.v'
+		},
+		Symbol{
+			id:     'main.main'
+			name:   'main'
+			kind:   .function
+			parent: 'main'
+			file:   'b.v'
+		},
+	]
+	g.edges = [
+		Edge{
+			from: 'main'
+			to:   'main.main'
+			kind: .defines
+		},
+		Edge{
+			from: 'main.main'
+			to:   'helper_a'
+			kind: .calls
+			file: 'a.v'
+		},
+		Edge{
+			from: 'main'
+			to:   'main.main'
+			kind: .defines
+		},
+		Edge{
+			from: 'main.main'
+			to:   'helper_b'
+			kind: .calls
+			file: 'b.v'
+		},
+	]
+	before := voidptr(g.edges.data)
+	disambiguate_ids(mut g)
+	assert edge_names(g.edges) == ['calls main.main@a.v>helper_a',
+		'calls main.main@b.v>helper_b', 'defines main>main.main@a.v',
+		'defines main>main.main@b.v']
+	assert voidptr(g.edges.data) == before
+}
+
+fn test_resolve_initializer_callers_rewrites_and_drops_in_place() {
+	mut g := Graph{}
+	g.symbols = [
+		Symbol{
+			id:   'm.limit'
+			name: 'limit'
+			kind: .constant
+			file: 'a.v'
+			line: 3
+		},
+	]
+	g.edges = [
+		Edge{
+			from: initializer_from(.constant, 'a.v', 3, 'limit')
+			to:   'compute'
+			kind: .calls
+		},
+		Edge{
+			from: initializer_from(.constant, 'a.v', 9, 'gone')
+			to:   'other'
+			kind: .calls
+		},
+		Edge{
+			from: 'm.f'
+			to:   'm.g'
+			kind: .calls
+		},
+	]
+	before := voidptr(g.edges.data)
+	resolve_initializer_callers(mut g)
+	assert edge_names(g.edges) == ['calls m.limit>compute', 'calls m.f>m.g']
+	assert voidptr(g.edges.data) == before
+}
+
+// json_test_graph is a graph with escaped strings, lines, builds and a library,
+// larger than the small chunks the tests write it in.
+fn json_test_graph() Graph {
+	return Graph{
+		root:    '/r'
+		roots:   {
+			'vlib': '/v/vlib'
+		}
+		symbols: []Symbol{len: 40, init: Symbol{
+			id:        'm.f${index}'
+			name:      'f"${index}'
+			kind:      .function
+			signature: 'fn f${index}()\n'
+			file:      'a.v'
+			line:      index
+		}}
+		edges:   []Edge{len: 60, init: Edge{
+			from:  'm.f${index}'
+			to:    'm.f${index + 1}'
+			kind:  .calls
+			lines: [index, index + 1]
+			build: if index % 3 == 0 { 'linux' } else { '' }
+		}}
+		library: Library{
+			roots:   {
+				'vlib': '/v/vlib'
+			}
+			symbols: []Symbol{len: 20, init: Symbol{
+				id:   'os.f${index}'
+				name: 'f${index}'
+				kind: .function
+			}}
+		}
+	}
+}
+
+// graph_json_of_master is what master (22e5779) wrote for tiny_json_graph: its
+// graph_to_json built graph.json whole, as one string.
+const graph_json_of_master = r'{"root":"C:\\r \"x\"","roots":{"vlib":"/v/vlib","app":"/a\rb"},"symbols":[{"id":"m.f","name":"f\"q\\b","kind":2,"signature":"fn f()\n\tx","file":"a.v","line":3,"end_line":0,"is_pub":false,"parent":"","doc":""},{"id":"m.S","name":"S","kind":4,"signature":"","file":"b.v","line":7,"end_line":0,"is_pub":false,"parent":"","doc":"é ok"},{"id":"m.g","name":"g","kind":2,"signature":"","file":"c_linux.v","line":1,"end_line":4,"is_pub":true,"parent":"m","doc":"","build":"linux"}],"edges":[{"from":"m.f","to":"m.S","kind":1,"provenance":0,"lines":[4,5,9],"build":"linux"},{"from":"m.S","to":"m.f","kind":5,"provenance":0}],"library":{"roots":{"vlib":"/v/vlib","mods":"/v/mods"},"symbols":[{"id":"os.ls","name":"ls","kind":2,"signature":"","file":"","line":0,"end_line":0,"is_pub":false,"parent":"","doc":""},{"id":"os.File","name":"File","kind":4,"signature":"","file":"","line":0,"end_line":0,"is_pub":false,"parent":"","doc":""}]}}'
+
+// what master wrote for a library with roots and no symbols, and for one with
+// symbols and no roots
+const graph_json_of_master_lib_roots = '{"root":"","roots":{},"symbols":[],"edges":[],"library":{"roots":{"vlib":"/v/vlib"},"symbols":[]}}'
+const graph_json_of_master_lib_symbols = '{"root":"","roots":{},"symbols":[],"edges":[],"library":{"roots":{},"symbols":[{"id":"os.ls","name":"ls","kind":2,"signature":"","file":"","line":0,"end_line":0,"is_pub":false,"parent":"","doc":""}]}}'
+
+// tiny_json_graph has a string of each kind JSON escapes, two roots, a symbol with
+// every field set, an edge with lines and a build and one without, and a library
+// with two roots.
+fn tiny_json_graph() Graph {
+	return Graph{
+		root:    'C:\\r "x"'
+		roots:   {
+			'vlib': '/v/vlib'
+			'app':  '/a\rb'
+		}
+		symbols: [
+			Symbol{
+				id:        'm.f'
+				name:      'f"q\\b'
+				kind:      .function
+				signature: 'fn f()\n\tx'
+				file:      'a.v'
+				line:      3
+			},
+			Symbol{
+				id:   'm.S'
+				name: 'S'
+				kind: .struct_
+				file: 'b.v'
+				line: 7
+				doc:  'é ok'
+			},
+			Symbol{
+				id:       'm.g'
+				name:     'g'
+				kind:     .function
+				file:     'c_linux.v'
+				line:     1
+				end_line: 4
+				is_pub:   true
+				parent:   'm'
+				build:    'linux'
+			},
+		]
+		edges:   [
+			Edge{
+				from:  'm.f'
+				to:    'm.S'
+				kind:  .calls
+				lines: [4, 5, 9]
+				build: 'linux'
+			},
+			Edge{
+				from: 'm.S'
+				to:   'm.f'
+				kind: .references
+			},
+		]
+		library: Library{
+			roots:   {
+				'vlib': '/v/vlib'
+				'mods': '/v/mods'
+			}
+			symbols: [
+				Symbol{
+					id:   'os.ls'
+					name: 'ls'
+					kind: .function
+				},
+				Symbol{
+					id:   'os.File'
+					name: 'File'
+					kind: .struct_
+				},
+			]
+		}
+	}
+}
+
+fn test_graph_json_is_what_master_wrote() {
+	dir := store_test_dir('master_bytes')
+	for chunk in [1, 16, graph_json_chunk] {
+		path := os.join_path(dir, 'graph_${chunk}.json')
+		publish(path, GraphBody{ g: tiny_json_graph(), chunk: chunk })!
+		assert os.read_file(path)! == graph_json_of_master, 'chunk ${chunk}'
+	}
+	assert graph_to_json(Graph{}) == '{"root":"","roots":{},"symbols":[],"edges":[]}'
+	assert graph_to_json(Graph{
+		library: Library{
+			roots: {
+				'vlib': '/v/vlib'
+			}
+		}
+	}) == graph_json_of_master_lib_roots
+	assert graph_to_json(Graph{
+		library: Library{
+			symbols: [Symbol{
+				id:   'os.ls'
+				name: 'ls'
+				kind: .function
+			}]
+		}
+	}) == graph_json_of_master_lib_symbols
+}
+
+// graph.json is spilled after every symbol, edge and library symbol, so the buffer
+// never holds much more than one chunk: never the whole file.
+fn test_save_graph_holds_about_one_chunk_at_a_time() {
+	dir := store_test_dir('chunk_peak')
+	g := json_test_graph()
+	whole := graph_to_json(g)
+	path := os.join_path(dir, 'graph.json')
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	mut o := JsonOut{
+		chunk: 16
+		sb:    strings.new_builder(64)
+		file:  unsafe { &f }
+	}
+	write_graph_json(g, mut o)!
+	o.spill(true)!
+	// one record of json_test_graph is under 200 bytes, the whole file over 9000
+	assert whole.len > 9000
+	assert o.peak < 16 + 300, 'held ${o.peak} of ${whole.len} bytes at once'
+	// and it was measured: every spill saw at least one record
+	assert o.peak >= 16
+	// a chunk several records long is filled before it is written, not one record at a time
+	mut f2 := os.create(os.join_path(dir, 'graph2.json'))!
+	defer {
+		f2.close()
+	}
+	mut o2 := JsonOut{
+		chunk: 1000
+		sb:    strings.new_builder(64)
+		file:  unsafe { &f2 }
+	}
+	write_graph_json(g, mut o2)!
+	o2.spill(true)!
+	assert o2.peak >= 1000 && o2.peak < 1000 + 300, 'held ${o2.peak} bytes at once with a 1000-byte chunk'
+}
+
+fn test_save_graph_writes_the_same_bytes_in_any_chunk_size() {
+	dir := store_test_dir('chunks')
+	g := json_test_graph()
+	whole := graph_to_json(g)
+	assert whole.len > 2000
+	for chunk in [1, 16, 1000, whole.len, whole.len * 2] {
+		path := os.join_path(dir, 'graph_${chunk}.json')
+		publish(path, GraphBody{ g: g, chunk: chunk })!
+		assert os.read_file(path)! == whole, 'chunk ${chunk}'
+	}
+}
+
+fn test_a_failed_chunk_write_is_an_error() {
+	dir := store_test_dir('chunk_fail')
+	path := os.join_path(dir, 'graph.json')
+	os.write_file(path, '')!
+	// opened for reading only, so the first write fails
+	mut f := os.open(path)!
+	defer {
+		f.close()
+	}
+	_ := write_graph_json_to(json_test_graph(), mut f, 16) or { return }
+	assert false, 'a write to a file opened for reading succeeded'
+}
+
+fn test_save_cache_writes_the_lines_it_joined_before() {
+	dir := cache_test_dir('lines')
+	entries := [
+		CacheEntry{
+			rel:  'a.v'
+			hash: 'h1'
+			fr:   FileResult{
+				symbols: [Symbol{ id: 'm.a', name: 'a', kind: .function }]
+			}
+		},
+		CacheEntry{
+			rel:   'b.v'
+			hash:  'h2'
+			stale: true
+		},
+	]
+	save_cache(dir, 'bin1', entries)
+	mut want := [cache_format, 'binary:bin1']
+	for e in entries {
+		want << '${e.rel}\t${e.hash}\t${if e.stale { '1' } else { '0' }}\t${encode_file_result(e.fr)}'
+	}
+	assert os.read_file(os.join_path(dir, cache_file_name))! == want.join('\n')
+}
+
+// graph_to_json builds graph.json whole, as one string, through the chunked writer
+// with no file. Not an oracle for the format: test_graph_json_is_what_master_wrote is.
+fn graph_to_json(g Graph) string {
+	mut o := JsonOut{
+		sb: strings.new_builder(1024)
+	}
+	// without a file, nothing can fail
+	write_graph_json(g, mut o) or { panic(err) }
+	return o.sb.str()
+}
+
+$if !windows {
+	#include <sys/resource.h>
+}
+
+struct C.rlimit {
+mut:
+	rlim_cur u64
+	rlim_max u64
+}
+
+fn C.getrlimit(resource int, limit &C.rlimit) int
+fn C.setrlimit(resource int, limit &C.rlimit) int
+
+// cache_test_entries are cache entries whose lines are far longer than `bytes`.
+fn cache_test_entries(bytes int) []CacheEntry {
+	return []CacheEntry{len: 4, init: CacheEntry{
+		rel:  'f${index}.v'
+		hash: 'h${index}'
+		fr:   FileResult{
+			symbols: [Symbol{
+				id:   'm.f${index}'
+				name: 'f'
+				kind: .function
+				doc:  'd'.repeat(bytes)
+			}]
+		}
+	}}
+}
+
+fn test_a_failed_cache_write_is_an_error() {
+	dir := cache_test_dir('write_fail')
+	path := os.join_path(dir, 'cache')
+	os.write_file(path, '')!
+	// opened for reading only, so the first write fails
+	mut f := os.open(path)!
+	defer {
+		f.close()
+	}
+	_ := write_cache_to(mut f, 'bin1', cache_test_entries(100)) or { return }
+	assert false, 'a cache write to a file opened for reading succeeded'
+}
+
+// cache_temp_files are the names in `dir` that save_cache's temp file takes.
+fn cache_temp_files(dir string) []string {
+	return (os.ls(dir) or { []string{} }).filter(it.starts_with('${cache_file_name}.tmp.'))
+}
+
+// Linux and macOS: the file size limit makes a write past 2 KiB fail (EFBIG) after
+// the temp file has been created, which no file Windows offers does. The cache the
+// earlier run wrote is still there, whole, and the cut temp file is gone.
+fn test_a_cache_write_that_fails_part_way_keeps_the_earlier_cache() {
+	$if !windows {
+		dir := cache_test_dir('cut')
+		path := os.join_path(dir, cache_file_name)
+		os.write_file(path, 'an earlier cache')!
+		mut old := C.rlimit{}
+		assert C.getrlimit(C.RLIMIT_FSIZE, &old) == 0
+		prev := os.signal_opt(.xfsz, os.SignalHandler(C.SIG_IGN))!
+		defer {
+			os.signal_opt(.xfsz, prev) or {}
+		}
+		small := C.rlimit{
+			rlim_cur: 2048
+			rlim_max: old.rlim_max
+		}
+		assert C.setrlimit(C.RLIMIT_FSIZE, &small) == 0
+		defer {
+			C.setrlimit(C.RLIMIT_FSIZE, &old)
+		}
+		save_cache(dir, 'bin1', cache_test_entries(10000))
+		assert C.setrlimit(C.RLIMIT_FSIZE, &old) == 0
+		assert os.read_file(path)! == 'an earlier cache'
+		assert cache_temp_files(dir) == [], 'a cut temp file was left'
+	}
+}
+
+// A cut file is closed before it is removed: on Windows an open file can't be, and
+// the removal's error is not reported. The test above covers the call on a cut write.
+fn test_a_cut_file_is_closed_and_removed() {
+	dir := cache_test_dir('discard')
+	path := os.join_path(dir, cache_file_name)
+	mut f := os.create(path)!
+	f.write_string('a cut line')!
+	close_and_remove(mut f, path)
+	// Linux removes an open file too, so there only this shows the close
+	assert !f.is_opened
+	assert !os.exists(path)
+}
+
+// A temp file that can't be created (a folder has its name) writes nothing: the
+// cache the earlier run wrote stays as it was.
+fn test_a_cache_temp_that_cannot_be_created_keeps_the_earlier_cache() {
+	dir := cache_test_dir('unopened')
+	path := os.join_path(dir, cache_file_name)
+	os.write_file(path, 'an earlier cache')!
+	os.mkdir(os.join_path(dir, '${cache_file_name}.tmp.${os.getpid()}'))!
+	save_cache(dir, 'bin1', cache_test_entries(100))
+	assert os.read_file(path)! == 'an earlier cache'
+}
+
+// A cache that can't be put in place (a folder has the cache's name, which no rename
+// replaces) leaves no temp file beside it.
+fn test_a_cache_that_cannot_be_put_in_place_leaves_no_temp_file() {
+	dir := cache_test_dir('unplaced')
+	path := os.join_path(dir, cache_file_name)
+	os.mkdir(path)!
+	save_cache(dir, 'bin1', cache_test_entries(100))
+	assert os.is_dir(path)
+	assert os.ls(path)! == [], 'the temp file was moved into the folder'
+	assert cache_temp_files(dir) == []
+}
+
+// A save over an earlier cache leaves the new cache, whole, and no temp file beside
+// it. (That the cache file never holds part of the new one is the cut-write test's.)
+fn test_save_cache_replaces_the_earlier_cache_whole() {
+	dir := cache_test_dir('replace')
+	path := os.join_path(dir, cache_file_name)
+	os.write_file(path, 'an earlier cache')!
+	entries := cache_test_entries(100)
+	save_cache(dir, 'bin1', entries)
+	got := load_cache(dir, 'bin1')
+	assert got.len == entries.len
+	assert got['f3.v'].fr.symbols[0].doc == 'd'.repeat(100)
+	assert cache_temp_files(dir) == []
+}
+
+// TestBody is what a test publishes: `text`, then a failure when `fail`, and it
+// reports `claim` bytes written when that is set, else the text's length.
+struct TestBody {
+	text  string
+	claim i64 = -1
+	fail  bool
+}
+
+fn (b TestBody) write_to(mut f os.File) !u64 {
+	f.write_string(b.text)!
+	if b.fail {
+		return error('a write failed part way')
+	}
+	return if b.claim >= 0 { u64(b.claim) } else { u64(b.text.len) }
+}
+
+// publish_temp_files are the names in `dir` that publish's temp file for `name` takes.
+fn publish_temp_files(dir string, name string) []string {
+	return (os.ls(dir) or { []string{} }).filter(it.starts_with('${name}.tmp.'))
+}
+
+fn test_publish_puts_the_file_in_place_whole() {
+	dir := store_test_dir('publish_ok')
+	path := os.join_path(dir, 'out.bin')
+	os.write_file(path, 'earlier')!
+	publish(path, TestBody{ text: 'the new content' })!
+	assert os.read_file(path)! == 'the new content'
+	assert publish_temp_files(dir, 'out.bin') == []
+}
+
+// A write that fails part way: the temp is closed and removed (Windows can't remove
+// an open file) and the earlier file stays.
+fn test_a_failed_publish_write_keeps_the_earlier_file() {
+	dir := store_test_dir('publish_fail')
+	path := os.join_path(dir, 'out.bin')
+	os.write_file(path, 'earlier')!
+	publish(path, TestBody{ text: 'a cut li', fail: true }) or {
+		assert os.read_file(path)! == 'earlier'
+		assert publish_temp_files(dir, 'out.bin') == []
+		return
+	}
+	assert false, 'a failed write was published'
+}
+
+// A file shorter than what was written to it (the final flush failed, which V's
+// close does not report) is not put in place. Here the writer claims more than it
+// wrote, which takes the same branch on every platform.
+fn test_a_short_published_file_is_not_put_in_place() {
+	dir := store_test_dir('publish_short')
+	path := os.join_path(dir, 'out.bin')
+	os.write_file(path, 'earlier')!
+	publish(path, TestBody{ text: 'abc', claim: 10 }) or {
+		assert os.read_file(path)! == 'earlier'
+		assert publish_temp_files(dir, 'out.bin') == []
+		return
+	}
+	assert false, 'a short file was published'
+}
+
+// A file that can't be put in place (a folder has its name) leaves no temp file.
+fn test_a_publish_that_cannot_be_put_in_place_leaves_no_temp_file() {
+	dir := store_test_dir('publish_unplaced')
+	path := os.join_path(dir, 'out.bin')
+	os.mkdir(path)!
+	publish(path, TestBody{ text: 'x' }) or {
+		assert err.msg().starts_with('failed to publish ${path}'), err.msg()
+		assert os.is_dir(path)
+		assert os.ls(path)! == [], 'the temp file was moved into the folder'
+		assert publish_temp_files(dir, 'out.bin') == []
+		return
+	}
+	assert false, 'a file was published over a folder'
+}
+
+// Linux and macOS: under a 300-byte file size limit, 600 bytes go into stdio's
+// buffer and every write succeeds; the final flush at close fails, which V's close
+// does not report. The earlier file stays and the short temp is removed.
+fn test_a_publish_whose_final_flush_fails_keeps_the_earlier_file() {
+	$if !windows {
+		dir := store_test_dir('publish_flush')
+		path := os.join_path(dir, 'out.bin')
+		os.write_file(path, 'earlier')!
+		mut old := C.rlimit{}
+		assert C.getrlimit(C.RLIMIT_FSIZE, &old) == 0
+		prev := os.signal_opt(.xfsz, os.SignalHandler(C.SIG_IGN))!
+		defer {
+			os.signal_opt(.xfsz, prev) or {}
+		}
+		small := C.rlimit{
+			rlim_cur: 300
+			rlim_max: old.rlim_max
+		}
+		assert C.setrlimit(C.RLIMIT_FSIZE, &small) == 0
+		defer {
+			C.setrlimit(C.RLIMIT_FSIZE, &old)
+		}
+		published := if _ := publish(path, TestBody{ text: 'x'.repeat(600) }) { true } else { false }
+		assert C.setrlimit(C.RLIMIT_FSIZE, &old) == 0
+		assert !published, 'a cut file was published'
+		assert os.read_file(path)! == 'earlier'
+		assert publish_temp_files(dir, 'out.bin') == []
+	}
+}
+
+// remove_stale_temps removes only regular files named `<name>.tmp.<digits>` beside
+// the file, last changed over an hour ago and not this process's. A temp 50 minutes old
+// stays, and every old one goes, not only the first listed.
+fn test_remove_stale_temps_removes_only_old_temps_of_the_file() {
+	dir := store_test_dir('stale')
+	path := os.join_path(dir, 'out.bin')
+	old := time.now().unix() - 2 * 3600
+	for name in ['out.bin.tmp.111', 'out.bin.tmp.222', 'out.bin.tmp.12x', 'out.bin.tmp.',
+		'other.bin.tmp.444', 'out.bin.tmp.${os.getpid()}', 'out.bin.tmp.666', 'out.bin.tmp.777'] {
+		os.write_file(os.join_path(dir, name), name)!
+	}
+	os.mkdir(os.join_path(dir, 'out.bin.tmp.333'))!
+	for name in ['out.bin.tmp.111', 'out.bin.tmp.12x', 'out.bin.tmp.', 'other.bin.tmp.444',
+		'out.bin.tmp.${os.getpid()}', 'out.bin.tmp.333', 'out.bin.tmp.666'] {
+		os.utime(os.join_path(dir, name), old, old)!
+	}
+	recent := time.now().unix() - 50 * 60
+	os.utime(os.join_path(dir, 'out.bin.tmp.777'), recent, recent)!
+	// a link where the system lets the test make one: it is not removed, nor what it reaches
+	target := os.join_path(dir, 'target.txt')
+	os.write_file(target, 'reached')!
+	os.utime(target, old, old)!
+	link := os.join_path(dir, 'out.bin.tmp.555')
+	made_link := if _ := os.symlink(target, link) { true } else { false }
+	remove_stale_temps(path, u32(os.getuid()))
+	for name in ['out.bin.tmp.111', 'out.bin.tmp.666'] {
+		assert !os.exists(os.join_path(dir, name)), 'the old temp ${name} was kept'
+	}
+	for name in ['out.bin.tmp.222', 'out.bin.tmp.12x', 'out.bin.tmp.', 'other.bin.tmp.444',
+		'out.bin.tmp.${os.getpid()}', 'out.bin.tmp.333', 'out.bin.tmp.777'] {
+		assert os.exists(os.join_path(dir, name)), '${name} was removed'
+	}
+	if made_link {
+		assert os.is_link(link)
+	}
+	assert os.read_file(target)! == 'reached'
+}
+
+// publish removes an old temp an earlier run left before it writes its own.
+fn test_publish_removes_an_old_temp_an_earlier_run_left() {
+	dir := store_test_dir('publish_stale')
+	path := os.join_path(dir, 'out.bin')
+	left := os.join_path(dir, 'out.bin.tmp.111')
+	os.write_file(left, 'a cut cache')!
+	old := time.now().unix() - 2 * 3600
+	os.utime(left, old, old)!
+	publish(path, TestBody{ text: 'new' })!
+	assert !os.exists(left)
+	assert os.read_file(path)! == 'new'
+}
+
+// Linux and macOS: an old temp of another account stays (a run as root leaves the temps
+// of other accounts); the owner's own is removed. Windows does not check the owner.
+fn test_remove_stale_temps_leaves_another_accounts_temp() {
+	$if !windows {
+		dir := store_test_dir('stale_owner')
+		path := os.join_path(dir, 'out.bin')
+		left := os.join_path(dir, 'out.bin.tmp.111')
+		os.write_file(left, 'theirs')!
+		old := time.now().unix() - 2 * 3600
+		os.utime(left, old, old)!
+		remove_stale_temps(path, u32(os.getuid()) + 1)
+		assert os.exists(left), 'the temp of another account was removed'
+		remove_stale_temps(path, u32(os.getuid()))
+		assert !os.exists(left), 'the account kept its own old temp'
+	}
+}
+
+// save_graph writes through publish: an old temp an earlier run left beside graph.json
+// is removed, and the graph is put in place.
+fn test_save_graph_removes_an_old_temp_an_earlier_run_left() {
+	dir := store_test_dir('save_graph_stale')
+	path := os.join_path(dir, 'graph.json')
+	left := os.join_path(dir, 'graph.json.tmp.111')
+	os.write_file(left, 'a cut graph')!
+	old := time.now().unix() - 2 * 3600
+	os.utime(left, old, old)!
+	save_graph(Graph{ root: dir }, path)!
+	assert !os.exists(left), 'save_graph left the old temp: it did not go through publish'
+	assert os.read_file(path)!.starts_with('{'), 'graph.json was not put in place'
+}
+
+// A file longer than the writer says it wrote is not put in place either.
+fn test_a_published_file_longer_than_reported_is_not_put_in_place() {
+	dir := store_test_dir('publish_long')
+	path := os.join_path(dir, 'out.bin')
+	os.write_file(path, 'earlier')!
+	publish(path, TestBody{ text: 'abcdef', claim: 2 }) or {
+		assert os.read_file(path)! == 'earlier'
+		assert publish_temp_files(dir, 'out.bin') == []
+		return
+	}
+	assert false, 'a file of another size than reported was published'
+}
+
+// append_library sizes each array once, to the project's arrays and every library
+// symbol and kept edge, and gives an edge with no file the rel it came from. The counts
+// (5 and 5) are ones doubling from 1 does not reach, and an array with room is not copied.
+fn test_append_library_sizes_each_array_once() {
+	mut g := Graph{
+		symbols: [Symbol{ id: 'main.run', name: 'run', kind: .function }]
+		edges:   [Edge{ from: 'main.run', to: 'vlib.os.rm', kind: .calls }]
+	}
+	assert g.symbols.cap == 1 && g.edges.cap == 1
+	by_rel := {
+		'vlib/os/os.v':   FileResult{
+			symbols: [Symbol{ id: 'vlib.os.rm', name: 'rm', kind: .function },
+				Symbol{ id: 'vlib.os.ls', name: 'ls', kind: .function }]
+			edges:   [Edge{ from: 'vlib.os.rm', to: 'vlib.os.ls', kind: .calls },
+				Edge{ from: 'vlib.os', to: 'vlib.os.rm', kind: .defines },
+				Edge{ from: 'vlib.os.rm', to: 'vlib.os.ls', kind: .references, lines: [3] }]
+		}
+		'vmodules/g/g.v': FileResult{
+			symbols: [Symbol{ id: 'vmodules.g.new', name: 'new', kind: .function },
+				Symbol{ id: 'vmodules.g.old', name: 'old', kind: .function }]
+			edges:   [
+				Edge{ from: 'vmodules.g.new', to: 'vlib.os.rm', kind: .calls, file: 'vmodules/g/g.v' },
+				Edge{ from: 'vmodules.g.old', to: 'vlib.os.ls', kind: .calls, file: 'vmodules/g/g.v' },
+				Edge{ from: 'vmodules.g.old', to: 'vlib.os.rm', kind: .calls, file: 'vmodules/g/g.v' },
+			]
+		}
+	}
+	files := append_library(mut g, by_rel, ['vlib/os/os.v', 'gone.v', 'vmodules/g/g.v'])
+	assert g.symbols.map(it.id) == ['main.run', 'vlib.os.rm', 'vlib.os.ls', 'vmodules.g.new',
+		'vmodules.g.old']
+	assert g.symbols.cap == 5, 'the symbols grew more than once'
+	assert g.edges.len == 5 && g.edges.cap == 5, 'the edges grew more than once'
+	assert g.edges[1].kind == .defines && g.edges[1].file == 'vlib/os/os.v'
+	assert g.edges.map(it.from)[2..] == ['vmodules.g.new', 'vmodules.g.old', 'vmodules.g.old']
+	assert files.keys().sorted() == ['vlib/os/os.v', 'vmodules/g/g.v']
+	// arrays that already have room are left as they are
+	mut roomy := Graph{
+		symbols: []Symbol{cap: 20}
+		edges:   []Edge{cap: 20}
+	}
+	append_library(mut roomy, by_rel, ['vlib/os/os.v', 'vmodules/g/g.v'])
+	assert roomy.symbols.len == 4 && roomy.symbols.cap == 20, 'an array with room was copied'
+	assert roomy.edges.len == 4 && roomy.edges.cap == 20, 'an array with room was copied'
+}
+
+// An extract merges the files' results in the order it lists the files, so graph.json
+// lists a's symbols before b's.
+fn test_an_extract_merges_the_files_in_their_order() {
+	root := write_tree('merge_order', {
+		'a.v': 'module m\n\npub fn alpha() {}\n'
+		'b.v': 'module m\n\npub fn beta() {}\n'
+	})
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	out := scratch_dir('merge_order_out')
+	g, _ := build_graph_resilient(root, '', out)
+	ids := g.symbols.filter(it.kind == .function).map(it.id)
+	assert ids == ['m.alpha', 'm.beta'], ids.str()
+}
+
+// An extract that reads no library keeps none: no root, no declaration.
+fn test_an_extract_without_the_library_keeps_no_library() {
+	root := write_tree('no_library', {
+		'a.v': 'module m\n\npub fn alpha() {}\n'
+	})
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	g, _ := build_graph_resilient(root, '', scratch_dir('no_library_out'))
+	assert g.library.roots.len == 0, g.library.roots.str()
+	assert g.library.symbols.len == 0
+}
+
+// With no worker binary there is no key to trust a cache by, so a library extract writes
+// none (the library's roots alone are no key).
+fn test_a_library_extract_with_no_worker_writes_no_cache() {
+	base, roots := library_fixture('library_no_worker')
+	defer {
+		os.rmdir_all(base) or {}
+		os.setenv('GRAPHIFY_LIB_VROOT', '', true)
+		os.setenv('GRAPHIFY_LIB_VMODULES', '', true)
+	}
+	out := os.join_path(base, 'out')
+	g, _ := build_graph_with_library(os.join_path(base, 'proj'), '', out, roots)
+	assert g.library.symbols.len > 0, 'the library was not read'
+	assert !os.exists(os.join_path(out, cache_file_name)), 'a cache was written with no key'
+}
+
+// merge_parsed sizes each array once, at the count of what it merges, in file order.
+fn test_merge_parsed_sizes_each_array_once() {
+	by_rel := {
+		'a.v': FileResult{
+			symbols: [Symbol{ id: 'm.a', name: 'a', kind: .function },
+				Symbol{ id: 'm.b', name: 'b', kind: .function }]
+			edges:   []Edge{len: 3, init: Edge{ from: 'm.a', to: 'm.x${index}', kind: .calls }}
+		}
+		'b.v': FileResult{
+			symbols: [Symbol{ id: 'm.c', name: 'c', kind: .function }]
+			edges:   []Edge{len: 2, init: Edge{ from: 'm.c', to: 'm.y${index}', kind: .calls }}
+		}
+	}
+	symbols, edges := merge_parsed(by_rel, ['b.v', 'gone.v', 'a.v'])
+	assert symbols.map(it.id) == ['m.c', 'm.a', 'm.b']
+	assert symbols.cap == 3
+	assert edges.len == 5 && edges.cap == 5
+	assert edges[0].to == 'm.y0' && edges[2].to == 'm.x0'
+}
+
+// build_index reserves one slot per graph edge at once: no doubling.
+fn test_build_index_reserves_one_edge_per_graph_edge() {
+	g := Graph{
+		symbols: [Symbol{ id: 'm.a', name: 'a', kind: .function },
+			Symbol{ id: 'm.b', name: 'b', kind: .function }]
+		edges:   []Edge{len: 5, init: Edge{
+			from: 'm.a'
+			to:   'm.b'
+			kind: .calls
+		}}
+	}
+	idx := g.build_index()
+	assert idx.edges.len == 5
+	assert idx.edges.cap == 5
+}
+
+// build_index: copies of one declaration with other builds need either build, and
+// with opposite builds none; a declaration with no build needs none.
+fn test_build_index_joins_the_builds_of_one_declarations_copies() {
+	g := Graph{
+		symbols: [Symbol{ id: 'm.any', name: 'any', kind: .function },
+			Symbol{ id: 'm.two', name: 'two', kind: .function, build: 'linux' },
+			Symbol{ id: 'm.two', name: 'two', kind: .function, build: 'windows' },
+			Symbol{ id: 'm.all', name: 'all', kind: .function, build: 'linux' },
+			Symbol{ id: 'm.all', name: 'all', kind: .function, build: '!linux' }]
+	}
+	idx := g.build_index()
+	assert 'm.any' !in idx.builds
+	assert (idx.builds['m.two'] or { 'none' }) == 'linux || windows'
+	assert 'm.all' !in idx.builds
+}
+
+// build_index: one call made under two builds is made under either; a call made once
+// with no build, or first with none and then with one, is made under every build.
+fn test_build_index_joins_the_builds_of_one_call_made_twice() {
+	g := Graph{
+		symbols: ['a', 'b', 'c', 'd'].map(Symbol{ id: 'm.${it}', name: it, kind: .function })
+		edges:   [Edge{ from: 'm.a', to: 'm.b', kind: .calls, build: 'linux' },
+			Edge{ from: 'm.a', to: 'm.b', kind: .calls, build: 'windows' },
+			Edge{ from: 'm.a', to: 'm.c', kind: .calls },
+			Edge{ from: 'm.a', to: 'm.c', kind: .calls, build: 'linux' },
+			Edge{ from: 'm.a', to: 'm.d', kind: .calls }]
+	}
+	idx := g.build_index()
+	assert (idx.call_builds['m.a\0m.b'] or { 'none' }) == 'linux || windows'
+	assert 'm.a\0m.c' !in idx.call_builds
+	assert 'm.a\0m.d' !in idx.call_builds
+}
+
+// build_index keeps the first of two library copies of an id, and no edge from an id
+// the graph does not declare, to the library or to the project.
+fn test_build_index_keeps_the_first_library_copy_and_no_edge_from_outside() {
+	g := Graph{
+		symbols: [Symbol{ id: 'm.a', name: 'a', kind: .function },
+			Symbol{ id: 'm.b', name: 'b', kind: .function }]
+		edges:   [Edge{ from: 'm.a', to: 'vlib.os.rm', kind: .calls },
+			Edge{ from: 'm.gone', to: 'vlib.os.rm', kind: .calls },
+			Edge{ from: 'm.gone', to: 'm.b', kind: .calls },
+			Edge{ from: 'm.a', to: 'm.b', kind: .calls }]
+		library: Library{
+			symbols: [
+				Symbol{ id: 'vlib.os.rm', name: 'rm', kind: .function, file: 'vlib/os/first.v' },
+				Symbol{ id: 'vlib.os.rm', name: 'rm', kind: .function, file: 'vlib/os/second.v' },
+			]
+		}
+	}
+	idx := g.build_index()
+	lib := idx.lib_by_id['vlib.os.rm'] or { Symbol{} }
+	assert lib.file == 'vlib/os/first.v'
+	assert edge_names(idx.lib_edges) == ['calls m.a>vlib.os.rm']
+	assert edge_names(idx.edges) == ['calls m.a>m.b']
+}
+
+// disambiguate_ids: an id declared twice in one test file is no collision, and a graph
+// with no collision is left as it is, its defines edges included.
+fn test_disambiguate_ids_leaves_a_graph_whose_copies_share_one_test_file() {
+	mut g := Graph{
+		symbols: [Symbol{ id: 'm', name: 'm', kind: .mod_ },
+			Symbol{ id: 'm.f', name: 'f', kind: .function, file: 'a_test.v', line: 3, parent: 'm' },
+			Symbol{ id: 'm.f', name: 'f', kind: .function, file: 'a_test.v', line: 9, parent: 'm' }]
+		edges:   [Edge{ from: 'm.f', to: 'm.g', kind: .calls, file: 'a_test.v' },
+			Edge{ from: 'm', to: 'm.old', kind: .defines }]
+	}
+	disambiguate_ids(mut g)
+	assert g.symbols.map(it.id) == ['m', 'm.f', 'm.f']
+	assert edge_names(g.edges) == ['calls m.f>m.g', 'defines m>m.old']
+}
+
+// disambiguate_ids: a renamed struct takes its fields with it (a field whose id does
+// not start with the struct's keeps its id) and its embeds edges, not a method of its
+// own whose id does not collide.
+fn test_disambiguate_ids_moves_a_renamed_structs_fields_and_embeds_only() {
+	mut g := Graph{
+		symbols: [
+			Symbol{ id: 'm.S', name: 'S', kind: .struct_, file: 'a_test.v', parent: 'm' },
+			Symbol{ id: 'm.S', name: 'S', kind: .struct_, file: 'b_test.v', parent: 'm' },
+			Symbol{ id: 'm.S.x', name: 'x', kind: .field, file: 'a_test.v', parent: 'm.S' },
+			Symbol{ id: 'odd.y', name: 'y', kind: .field, file: 'a_test.v', parent: 'm.S' },
+			Symbol{ id: 'm.S.run', name: 'run', kind: .method, file: 'a_test.v', parent: 'm.S' },
+		]
+		edges:   [Edge{ from: 'm.S', to: 'm.T', kind: .embeds, file: 'a_test.v' }]
+	}
+	disambiguate_ids(mut g)
+	assert g.symbols.map('${it.id} ${it.parent}') == ['m.S@a_test.v m', 'm.S@b_test.v m',
+		'm.S@a_test.v.x m.S@a_test.v', 'odd.y m.S@a_test.v', 'm.S.run m.S']
+	assert g.edges.filter(it.kind == .embeds).map(it.from) == ['m.S@a_test.v']
+}
+
+// resolve_initializer_callers moves an initializer's edge to the constant, global or
+// field declared at its site, and drops one naming any other kind of declaration.
+fn test_resolve_initializer_callers_takes_only_constants_globals_and_fields() {
+	mut g := Graph{
+		symbols: [
+			Symbol{ id: 'm.k', name: 'k', kind: .constant, file: 'a.v', line: 2 },
+			Symbol{ id: 'm.f', name: 'f', kind: .function, file: 'a.v', line: 5 },
+		]
+		edges:   [
+			Edge{ from: initializer_from(.constant, 'a.v', 2, 'k'), to: 'm.x', kind: .calls },
+			Edge{ from: initializer_from(.function, 'a.v', 5, 'f'), to: 'm.y', kind: .calls },
+		]
+	}
+	resolve_initializer_callers(mut g)
+	assert edge_names(g.edges) == ['calls m.k>m.x']
+}
+
+// An extract records no text hash for a file it could not read.
+fn test_an_extract_records_no_hash_for_a_file_it_cannot_read() {
+	root := write_tree('unreadable', {
+		'a.v': 'module m\n\npub fn alpha() {}\n'
+		'b.v': 'module m\n\npub fn beta() {}\n'
+	})
+	b := os.join_path(root, 'b.v')
+	defer {
+		$if windows {
+			os.exec(['icacls', b, '/remove:d', '*S-1-1-0'])
+		}
+		os.rmdir_all(root) or {}
+	}
+	$if windows {
+		// Everyone may not read it
+		r := os.exec(['icacls', b, '/deny', '*S-1-1-0:(R)'])
+		assert r.exit_code == 0, r.output
+	} $else {
+		// a link to nothing, which root can't read either
+		os.rm(b) or { panic(err) }
+		os.symlink(os.join_path(root, 'gone'), b) or { panic(err) }
+	}
+	assert (os.read_file(b) or { '' }) == '', 'the test could not make b.v unreadable'
+	g, _ := build_graph_resilient(root, '', scratch_dir('unreadable_out'))
+	assert g.file_hashes.keys() == ['a.v']
 }

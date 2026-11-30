@@ -91,6 +91,72 @@ pub fn build_graph_resilient(root string, worker_exe string, out_dir string) (Gr
 	return build_graph_with_library(root, worker_exe, out_dir, LibraryRoots{})
 }
 
+// merge_parsed puts the symbols and edges parsed for `rels`, in that order, into one
+// array each, of the size counted first: grown by doubling, the vlang graph's edges
+// took blocks of up to 256 MiB, which Boehm can refuse. A rel with no result adds
+// nothing.
+fn merge_parsed(by_rel map[string]FileResult, rels []string) ([]Symbol, []Edge) {
+	mut n_symbols := 0
+	mut n_edges := 0
+	for rel in rels {
+		if fr := by_rel[rel] {
+			n_symbols += fr.symbols.len
+			n_edges += fr.edges.len
+		}
+	}
+	mut symbols := []Symbol{cap: n_symbols}
+	mut edges := []Edge{cap: n_edges}
+	for rel in rels {
+		if fr := by_rel[rel] {
+			symbols << fr.symbols
+			edges << fr.edges
+		}
+	}
+	return symbols, edges
+}
+
+// append_library adds the symbols parsed for the library files `lib_rels`, and the
+// edges of theirs that keeps_library_edge keeps (an edge with no file gets its rel), to
+// `g`, and returns the set of those files. Each array grows at most once, to the size
+// counted first: grown by doubling, the vlang graph's arrays took blocks Boehm can
+// refuse. A rel with no result adds nothing.
+fn append_library(mut g Graph, by_rel map[string]FileResult, lib_rels []string) map[string]bool {
+	mut n_symbols := g.symbols.len
+	mut n_edges := g.edges.len
+	for rel in lib_rels {
+		if fr := by_rel[rel] {
+			n_symbols += fr.symbols.len
+			for e in fr.edges {
+				if keeps_library_edge(e, rel) {
+					n_edges++
+				}
+			}
+		}
+	}
+	if n_symbols > g.symbols.cap {
+		g.symbols = with_cap(g.symbols, n_symbols)
+	}
+	if n_edges > g.edges.cap {
+		g.edges = with_cap(g.edges, n_edges)
+	}
+	mut lib_files := map[string]bool{}
+	for rel in lib_rels {
+		if fr := by_rel[rel] {
+			lib_files[rel] = true
+			g.symbols << fr.symbols
+			for e in fr.edges {
+				if keeps_library_edge(e, rel) {
+					g.edges << Edge{
+						...e
+						file: if e.file == '' { rel } else { e.file }
+					}
+				}
+			}
+		}
+	}
+	return lib_files
+}
+
 // build_graph_with_library is build_graph_resilient that also reads the modules the
 // project imports from `lib` (VROOT's vlib and VMODULES), so the project's calls and
 // type references into them resolve. Their declarations take part in resolution, and
@@ -148,35 +214,10 @@ pub fn build_graph_with_library(root string, worker_exe string, out_dir string, 
 	mut stale := run.stale.clone()
 	mut partial := run.partial.clone()
 
-	for path in files {
-		if fr := run.by_rel[rel_path(abs_root, path)] {
-			g.symbols << fr.symbols
-			g.edges << fr.edges
-		}
-	}
+	g.symbols, g.edges = merge_parsed(run.by_rel, items.map(it.rel))
 	project_len := g.symbols.len
 	lib_rels := if lib.enabled() { run.parse_library(lib, g.symbols, abs_root) } else { []string{} }
-	mut lib_files := map[string]bool{}
-	for rel in lib_rels {
-		if fr := run.by_rel[rel] {
-			lib_files[rel] = true
-			g.symbols << fr.symbols
-			// a call inside vlib is not one of the project's, nor is a type a vlib body
-			// names (a reference with lines, see add_body_ref); a module from VMODULES is
-			// kept whole, calls and all (keep_reached_library). The edges say which file
-			// they come from, which keep_reached_library goes by, since a `C.` binding's
-			// id is one for the project and the library
-			whole := rel.starts_with(lib_vmodules_prefix)
-			for e in fr.edges {
-				if (e.kind != .calls && !(e.kind == .references && e.lines.len > 0)) || whole {
-					g.edges << Edge{
-						...e
-						file: if e.file == '' { rel } else { e.file }
-					}
-				}
-			}
-		}
-	}
+	mut lib_files := append_library(mut g, run.by_rel, lib_rels)
 	failed.sort()
 	stale.sort()
 	partial.sort()
@@ -749,23 +790,63 @@ pub fn build_graph(opts Options) Graph {
 // two declarations are already in the same one.
 // regenerate_defines replaces every `defines` edge with one built from the
 // symbols' current parent and id.
+//
+// It works in g.edges' own array, with no copy of it (a copy of the vlang graph's
+// edges is a 194 MiB block, which Boehm can refuse): the other edges move to the
+// front in order, and the new `defines` follow. Only when the kept edges and the new
+// `defines` do not fit in its capacity does it take one array of the size it needs.
 fn regenerate_defines(mut g Graph) {
-	mut rest := []Edge{cap: g.edges.len}
-	for e in g.edges {
+	mut kept := 0
+	for i in 0 .. g.edges.len {
+		e := g.edges[i]
 		if e.kind != .defines {
-			rest << e
+			// kept <= i: the edge at i is read before anything overwrites it
+			g.edges[kept] = e
+			kept++
 		}
 	}
+	g.edges.trim(kept)
+	mut defines := 0
 	for s in g.symbols {
-		if s.parent != '' && s.kind != .import_ {
-			rest << Edge{
+		if has_defines_edge(s) {
+			defines++
+		}
+	}
+	if kept + defines > g.edges.cap {
+		g.edges = with_cap(g.edges, kept + defines)
+	}
+	for s in g.symbols {
+		if has_defines_edge(s) {
+			g.edges << Edge{
 				from: s.parent
 				to:   s.id
 				kind: .defines
 			}
 		}
 	}
-	g.edges = rest
+}
+
+// has_defines_edge says whether the graph has a `defines` edge from s's parent to s.
+fn has_defines_edge(s Symbol) bool {
+	return s.parent != '' && s.kind != .import_
+}
+
+// keeps_library_edge says whether the graph keeps `e`, an edge of the library
+// file `rel`. A call inside vlib is not one of the project's, nor is a type a vlib
+// body names (a reference with lines, see add_body_ref); a module from VMODULES is
+// kept whole, calls and all (keep_reached_library). The edges say which file they
+// come from, which keep_reached_library goes by, since a `C.` binding's id is one
+// for the project and the library.
+fn keeps_library_edge(e Edge, rel string) bool {
+	return (e.kind != .calls && !(e.kind == .references && e.lines.len > 0))
+		|| rel.starts_with(lib_vmodules_prefix)
+}
+
+// with_cap returns a copy of `a` in a new array that holds `cap` elements.
+fn with_cap[T](a []T, cap int) []T {
+	mut b := []T{cap: cap}
+	b << a
+	return b
 }
 
 // main_unit_files returns the files that declare `module main` (or no module),
@@ -1003,22 +1084,20 @@ fn disambiguate_ids(mut g Graph) {
 	// symbols don't need, since they carry `file` directly) to know which
 	// of the several now-differently-renamed declarations a given edge
 	// actually belongs to. Edge's fields are all `pub:` (read-only), so a
-	// changed edge is a new value, same as resolve_edges builds below. Only
-	// a renamed declaration's edges move: a global that shares a colliding
-	// function's id keeps its id, and its edges keep it too.
-	mut with_from_renamed := []Edge{cap: g.edges.len}
-	for e in g.edges {
+	// changed edge is a new value, written over the old one in g.edges' own
+	// array (a copy of the vlang graph's edges is a 194 MiB block, which Boehm
+	// can refuse). Only a renamed declaration's edges move: a global that shares
+	// a colliding function's id keeps its id, and its edges keep it too.
+	for i in 0 .. g.edges.len {
+		e := g.edges[i]
 		if (e.kind == .calls || e.kind == .embeds || e.kind == .references)
 			&& renamed_at[site_key(e.from, e.file)] {
-			with_from_renamed << Edge{
+			g.edges[i] = Edge{
 				...e
 				from: '${e.from}@${e.file}'
 			}
-		} else {
-			with_from_renamed << e
 		}
 	}
-	g.edges = with_from_renamed
 }
 
 // only_id returns the id that every candidate shares, or none if they disagree.
@@ -1160,7 +1239,8 @@ struct CallResolution {
 // struct field's initializer the declaration's final id. That id is set by
 // disambiguate_ids and separate_member_ids, after extraction, so the caller is
 // keyed by initializer_from until now. A call whose declaration isn't in the
-// graph is dropped rather than left pointing at nothing.
+// graph is dropped rather than left pointing at nothing. It works in g.edges'
+// own array, with no copy of it (see regenerate_defines).
 fn resolve_initializer_callers(mut g Graph) {
 	mut final_id := map[string]string{}
 	for s in g.symbols {
@@ -1168,16 +1248,22 @@ fn resolve_initializer_callers(mut g Graph) {
 			final_id[initializer_from(s.kind, s.file, s.line, s.name)] = s.id
 		}
 	}
-	mut out := []Edge{cap: g.edges.len}
-	for e in g.edges {
+	mut kept := 0
+	for i in 0 .. g.edges.len {
+		e := g.edges[i]
+		// kept <= i: the edge at i is read before anything overwrites it
 		if !e.from.starts_with('init\x00') {
-			out << e
-			continue
+			g.edges[kept] = e
+		} else {
+			id := final_id[e.from] or { continue }
+			g.edges[kept] = Edge{
+				...e
+				from: id
+			}
 		}
-		id := final_id[e.from] or { continue }
-		out << Edge{...e, from: id}
+		kept++
 	}
-	g.edges = out
+	g.edges.trim(kept)
 }
 
 fn resolve_edges(mut g Graph) {

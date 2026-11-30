@@ -224,8 +224,10 @@ jobs:
           v -prealloc test .
           v -prealloc -d prealloc_no_recycle test .
 
+      # gc_warn_on_stderr: Boehm's warnings go to stderr (Linux and macOS); the vlang
+      # extract below counts one of them (thirdparty/libgc/gc.c:13398)
       - name: Build CLI
-        run: v -o bin/graphify cmd/cli
+        run: v -d gc_warn_on_stderr -o bin/graphify cmd/cli
 
       # The MCP daemon end to end (daemon.v): two servers share one daemon, each exits
       # with its client, and the daemon goes away once its binary is rebuilt. On
@@ -268,7 +270,16 @@ jobs:
           # next one. Boehm turns them on for any value, even an empty one, so set
           # the variable only on Linux.
           if [ "$RUNNER_OS" = Linux ]; then export GC_PRINT_STATS=1; fi
-          ./bin/graphify extract "$RUNNER_TEMP/vlang" --out "$RUNNER_TEMP/graph-out"
+          # the interval of Boehm's "Repeated allocation of very large block" warning
+          # (thirdparty/libgc/gc.c:13398, default interval :25413); a refused block ends in
+          # the abort at gc.c:18672 or GC_alloc_large's NULL return at :18674, neither of
+          # which this counts
+          export GC_LARGE_ALLOC_WARN_INTERVAL=1
+          status=0
+          ./bin/graphify extract "$RUNNER_TEMP/vlang" --out "$RUNNER_TEMP/graph-out" 2> "$RUNNER_TEMP/gc.err" || status=$?
+          cat "$RUNNER_TEMP/gc.err" >&2
+          echo "Boehm warned of a large block $(grep -c 'GC Warning: Repeated allocation of very large block' "$RUNNER_TEMP/gc.err") times"
+          if [ "$status" != 0 ]; then exit "$status"; fi
           cat "$RUNNER_TEMP/graph-out/GRAPH_REPORT.md"
 
       # What the updater extracts with (bin/graphify-extract): the same graph as the
