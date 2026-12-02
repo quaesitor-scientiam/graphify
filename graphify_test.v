@@ -4,6 +4,7 @@ import os
 import time
 import x.json2
 import strings
+import crypto.sha256
 
 fn C.LockFile(file voidptr, offset_low u32, offset_high u32, bytes_low u32, bytes_high u32) int
 
@@ -10535,6 +10536,48 @@ fn test_a_loaded_graph_notes_a_file_changed_since_its_manifest_was_written() {
 	assert !loaded.get_body('greet').contains('has changed'), loaded.get_body('greet')
 	os.write_file(os.join_path(root, 'a.v'), '// added\n${src}') or { panic(err) }
 	assert loaded.get_body('greet').starts_with('// a.v has changed since the graph was built'), loaded.get_body('greet')
+}
+
+fn test_a_loaded_graph_has_the_source_hashes_of_the_manifest_beside_it() {
+	root := write_tree('load_hashes', {
+		'a.v': 'module demo\n\npub fn first() {}\n'
+		'b.v': 'module demo\n\npub fn second() {}\n'
+		'c.v': 'module demo\n\npub fn third() {}\n'
+	})
+	out := root + '_out'
+	defer {
+		os.rmdir_all(root) or {}
+		os.rmdir_all(out) or {}
+	}
+	g := build_graph(Options{ root: root })
+	write_bundle(g, out, ExtractReport{}) or { panic(err) }
+	path := os.join_path(out, 'graph.json')
+	loaded := load_graph(path) or { panic(err) }
+	// each file's own hash, the first, the last and the one between: the SHA-256 of its
+	// text, taken here and not from text_hash, which the extract wrote them with
+	mut files := loaded.file_hashes.keys()
+	files.sort()
+	assert files == ['a.v', 'b.v', 'c.v']
+	for f in files {
+		assert loaded.file_hashes[f] == sha256.hexhash(os.read_file(os.join_path(root, f)) or {
+			panic(err)
+		}), f
+	}
+	// a merged graph has roots, and no manifest beside it is of its files
+	save_graph(Graph{
+		...g
+		roots: {
+			'demo': root
+		}
+	}, path) or { panic(err) }
+	merged := load_graph(path) or { panic(err) }
+	assert merged.roots.len == 1
+	assert merged.file_hashes.len == 0, merged.file_hashes.str()
+	// and one with no manifest beside it has none
+	save_graph(g, path) or { panic(err) }
+	os.rm(os.join_path(out, 'manifest.json')) or { panic(err) }
+	alone := load_graph(path) or { panic(err) }
+	assert alone.symbols.len == g.symbols.len && alone.file_hashes.len == 0
 }
 
 fn test_a_for_loop_over_a_range_takes_the_type_of_its_typed_bound() {
