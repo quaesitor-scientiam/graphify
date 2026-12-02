@@ -1032,14 +1032,22 @@ fn test_a_new_server_replaces_the_stored_graph_of_a_named_worktree() {
 	with_cli(cli, stores, fn [fx, stores] () {
 		lib := os.join_path(fx.wt, 'lib', 'lib.v')
 		store := graphify.worktree_store(stores, fx.wt)
+		// under -prealloc no read's memory is given back: 16 readers reading without a
+		// pause ran a Windows runner out of memory, so fewer readers pause between reads
+		mut readers_n := 16
+		mut pause := time.Duration(0)
+		$if prealloc {
+			readers_n = 8
+			pause = 10 * time.millisecond
+		}
 		for round in ['first', 'second', 'third', 'fourth'] {
 			os.write_file(lib, 'module lib\n\npub fn helper() string {\n\treturn "${round}_wt"\n}\n') or {
 				panic(err)
 			}
 			mut readers := []thread int{}
 			if round != 'first' {
-				for _ in 0 .. 16 {
-					readers << spawn read_until_extracting(store)
+				for _ in 0 .. readers_n {
+					readers << spawn read_until_extracting(store, pause)
 				}
 			}
 			// a server of its own, with nothing read yet
@@ -1057,8 +1065,9 @@ fn test_a_new_server_replaces_the_stored_graph_of_a_named_worktree() {
 }
 
 // read_until_extracting reads the graph in `store` again and again until an extract
-// into it has begun, and returns how often; not for ever, when none does.
-fn read_until_extracting(store string) int {
+// into it has begun, and returns how often; not for ever, when none does. It waits
+// `pause` between reads.
+fn read_until_extracting(store string, pause time.Duration) int {
 	path := os.join_path(store, 'graph.json')
 	state := os.join_path(store, 'worktree-state')
 	started := time.now()
@@ -1066,12 +1075,14 @@ fn read_until_extracting(store string) int {
 	for os.exists(state) && time.since(started) < 30 * time.second {
 		graphify.load_graph(path) or { break }
 		n++
+		time.sleep(pause)
 	}
 	// the state file goes just before the extract is started
 	gone := time.now()
 	for time.since(gone) < 100 * time.millisecond {
 		graphify.load_graph(path) or { break }
 		n++
+		time.sleep(pause)
 	}
 	return n
 }
