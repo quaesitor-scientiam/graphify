@@ -1018,6 +1018,64 @@ fn test_a_call_that_names_a_worktree_is_answered_from_it() {
 	})
 }
 
+fn test_a_new_server_replaces_the_stored_graph_of_a_named_worktree() {
+	// A server starts the extract of a worktree while the graph stored for it is read.
+	// On Windows an extract that has that file open, as the server had it, can't
+	// replace it. Readers of it, as other sessions are, go on until the extract, which
+	// removes the state file first, has been started.
+	fx := folder_fixture('stored')
+	cli := build_cli()
+	defer {
+		os.rmdir_all(fx.dir) or {}
+	}
+	stores := os.join_path(fx.dir, 'stores')
+	with_cli(cli, stores, fn [fx, stores] () {
+		lib := os.join_path(fx.wt, 'lib', 'lib.v')
+		store := graphify.worktree_store(stores, fx.wt)
+		for round in ['first', 'second', 'third', 'fourth'] {
+			os.write_file(lib, 'module lib\n\npub fn helper() string {\n\treturn "${round}_wt"\n}\n') or {
+				panic(err)
+			}
+			mut readers := []thread int{}
+			if round != 'first' {
+				for _ in 0 .. 16 {
+					readers << spawn read_until_extracting(store)
+				}
+			}
+			// a server of its own, with nothing read yet
+			mut d := &Daemon{
+				cfg: fx.cfg
+			}
+			text, is_error := d.call(fx.main, 'get_body', body_args(fx.wt))
+			for n in readers.wait() {
+				assert n > 1, round
+			}
+			assert !is_error, '${round}: ${text}'
+			assert text.contains('${round}_wt'), '${round}: ${text}'
+		}
+	})
+}
+
+// read_until_extracting reads the graph in `store` again and again until an extract
+// into it has begun, and returns how often; not for ever, when none does.
+fn read_until_extracting(store string) int {
+	path := os.join_path(store, 'graph.json')
+	state := os.join_path(store, 'worktree-state')
+	started := time.now()
+	mut n := 0
+	for os.exists(state) && time.since(started) < 30 * time.second {
+		graphify.load_graph(path) or { break }
+		n++
+	}
+	// the state file goes just before the extract is started
+	gone := time.now()
+	for time.since(gone) < 100 * time.millisecond {
+		graphify.load_graph(path) or { break }
+		n++
+	}
+	return n
+}
+
 fn test_a_server_without_a_daemon_answers_for_a_folder() {
 	fx := folder_fixture('alone')
 	cli := build_cli()
