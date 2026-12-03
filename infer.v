@@ -1010,8 +1010,24 @@ fn (inf &Infer) call_result(e Edge, to string, steps []string, depth int) ?Infer
 		if conv := inf.qualified_conversion(call) {
 			return conv.as_type()
 		}
-		id = (resolve_qualified_callee(call, inf.by_name, inf.site_of, inf.scope_of)?).id
-		t = inf.returns(id)?
+		if res := resolve_qualified_callee(call, inf.by_name, inf.site_of, inf.scope_of) {
+			id = res.id
+			t = inf.returns(id)?
+		} else if call.to.starts_with('C.') && call.to.count('.') == 1 {
+			// a C binding whose declarations a program or test file splits into several ids
+			// (disambiguate_ids) names no one function, but V's call has the type they all return
+			// when that type is one name every declaration reads alike (agreed_return)
+			mut ids := []string{}
+			for c in inf.by_name[call.to] or { []CallCand{} } {
+				if c.id !in ids {
+					ids << c.id
+				}
+			}
+			t = inf.agreed_return(ids)?
+			id = ids[0]
+		} else {
+			return none
+		}
 	} else if res := resolve_callee(call, inf.by_name, inf.site_of, inf.imports_of) {
 		id = res.id
 		t = inf.returns(id)?
@@ -1643,6 +1659,51 @@ fn (inf &Infer) same_return(ids []string) ?InferredType {
 	return first
 }
 
+// agreed_return is the type every declaration in `ids` returns: each has a return type, all spell
+// it alike, the spelling is a single type name (is_single_type_name, after bare_type), and each
+// declaration's file reads it as the same declared type, or none of them as a declared type. A
+// spelling that is no single type name (an array, a map, a function type, a type with type
+// arguments) never agrees across ids: the names inside it are read by each declaration's file,
+// and one module is no guarantee they are the same (each program of a `module main` folder
+// declares its own). none for no ids, or on any difference; one id is its own return type.
+fn (inf &Infer) agreed_return(ids []string) ?InferredType {
+	if ids.len == 0 {
+		return none
+	}
+	first := inf.returns(ids[0])?
+	first_decl := inf.declared_type_id(first)
+	for id in ids[1..] {
+		r := inf.returns(id)?
+		if r.text != first.text || inf.declared_type_id(r) != first_decl {
+			return none
+		}
+		if !is_single_type_name(bare_type(r.text)) {
+			return none
+		}
+	}
+	return first
+}
+
+// is_single_type_name reports whether a type text is one name and nothing around it (`Foo`,
+// `os.File`, `voidptr`): no array, map, channel, function type or type arguments, whose names
+// each module reads for itself.
+fn is_single_type_name(text string) bool {
+	return is_named_type(text) && text.bytes().all(is_name_byte(it) || it == `.`)
+}
+
+// declared_type_id is the id of the declaration the module of `t` reads its type as, '' when it
+// is no single named type or names no declaration there.
+fn (inf &Infer) declared_type_id(t InferredType) string {
+	text := bare_type(t.text)
+	if !is_single_type_name(text) {
+		return ''
+	}
+	named := text
+	qual := if named.contains('.') { named.all_before_last('.') } else { '' }
+	d := inf.named_decl(named.all_after_last('.'), qual, t, t.file) or { return '' }
+	return d.id
+}
+
 fn (inf &Infer) returns(id string) ?InferredType {
 	sig := inf.sig_of[id] or { return none }
 	mut name := inf.name_of[id] or { return none }
@@ -2110,16 +2171,24 @@ fn (inf &Infer) field_of(t InferredType, name string, file string, depth int) ?I
 	if st := shared {
 		return st
 	}
-	// a field of an embedded struct, or the embedded struct itself, `s.Base`
+	// a field of an embedded struct, or the embedded struct itself, `s.Base`; copies of a struct
+	// declared per platform that embed a different Base each name no one type
 	mut found := []InferredType{}
+	mut embeds_named := []InferredType{}
 	for emb in inf.embedded(decl) {
 		et := emb.as_type()
 		if et.text == name {
-			return et
+			if et !in embeds_named {
+				embeds_named << et
+			}
+			continue
 		}
 		if ft := inf.field_of(et, name, file, depth + 1) {
 			found << ft
 		}
+	}
+	if embeds_named.len > 0 {
+		return if embeds_named.len == 1 { embeds_named[0] } else { none }
 	}
 	return if found.len == 1 { found[0] } else { none }
 }

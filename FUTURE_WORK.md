@@ -193,16 +193,31 @@ return type. It is a symbol now, with id `C.name` and signature `fn C.name(...) 
 so a call takes its result type from it (`extract_fn`, in backend_v.v). The `C.`
 keeps it apart from a V function of the same name in the same file, the collision
 the old skip guarded against. A binding is indexed under `C.name`, so a bare
-`name(...)` never finds it, and `c_binding_callee` (graphify.v) resolves a
-`C.name(...)` call to the one function of that name. Copies of a binding declared in
-several files share one id, and the `unaddressable` rule does not apply to C ids,
+`name(...)` never finds it. Copies of a binding declared in several files of ordinary
+modules share one id, and the `unaddressable` rule does not apply to C ids,
 since C has one namespace. A `type C.X = ...` declaration is a C type with the same
 id form, and `C.X(v)` is a conversion to it, so it resolves as a call of the type.
 On the vlib extract, 5,321 of the 5,329 calls to `C.` names now point at a binding
 or a C type, and the 8 left undeclared name no declaration in the program. Before
 this, every one of the 5,324 calls was raw.
-A test copy of a binding in several files resolves to one of its copies, which may
-carry the file as a suffix.
+Since November 2026 a `C.name(...)` call is linked in `resolve_edges`' own C step, as a
+C type reference is (`host_type_ref`, below): to each of the nearest declarations the
+calling file reaches; when it reaches none, to the name's one id in the program
+(extracted); with several ids (a test file or a program splits them, `disambiguate_ids`)
+or none, it is undeclared. `c_binding_callee` (graphify.v) is left to type inference,
+which wants one sure function: it gives the one id every declaration shares, and none
+when there are several. With several, the call's value still has a type when every
+declaration returns the same one (`agreed_return`, infer.v): the same spelling, a single type
+name, read by each declaration's file as the same declared type. A spelling that is no single
+type name (`[]Foo`, `map[string]Foo`, `Box[Foo]`, `fn () Foo`) gives the call no type, as each
+program of a `module main` folder reads `Foo` as its own; no split C id on the vlang tree of
+December 2026 returns one. So `p := C.mmap(...)` in
+vlib/v/util/machosign keeps `p.vbytes(n)` and the `.clone()` calls after it linked, though a
+program (examples/1brc) splits `C.mmap`'s ids.
+Not covered: declarations of one C name in different ordinary modules share one id, and its
+return type is read in the first declaration's module. When `fn C.mk() Foo` is declared in
+modules a and m, each with its own `Foo`, a call in m types its value as a's `Foo` and links
+`a.Foo.go` for `C.mk().go()` (graphify `1a0e5fb` does the same).
 
 What is left of C is decided, not open (measured October 2026 on the full vlang
 tree, 158,767 symbols). Calls to C names: 5,806, of which 5,798 resolve to a
@@ -334,7 +349,14 @@ same-named V types, although vlib/builtin/js declares each one (`pub interface J
 (backend_v.v) now keeps the qualifier, and a JS declaration keeps its `JS.` on its signature,
 as a C struct keeps `C.`. `host_type_ref` (graphify.v) then names only C or JS
 declarations: the nearest ones, in the referencing file, its module, or a module it can see,
-then the program's one. A bare name is a V type,
+then (since November 2026) in the modules those modules import, and theirs in turn, one
+depth at a time (builtin's own imports count as one step away, like the imports of a module
+the file imports), the nearest depth that declares it winning, then the program's one.
+Not covered: an import reaches every module whose id ends in its path (`import_reaches`, as for
+the modules a file sees), so `import alpha` also takes in the imports of an unrelated
+`other.alpha`, and a C type one of those declares wins over the one the program reaches a depth
+further, where graphify `1a0e5fb` left the reference undeclared. On the vlang tree of December
+2026 no C or JS reference changes target this way. A bare name is a V type,
 so a C or JS declaration is no longer a candidate for it: the bare `Window` in
 `sokol/sapp/sapp_linux.c.v` had been ambiguous with `type C.Window`. A C or JS type that
 nothing in the program declares is marked undeclared and counted as external. When the
@@ -343,17 +365,18 @@ describes the one C type: `C.timespec` is declared by os, sync and time, which f
 imports. V3 picks one of them (time's from fasthttp and picoev, but os's `C.timeval` from net),
 and the graph does not try to tell which. One declared by several modules, none of which the
 referencing code sees, is undeclared too: `C.XEvent` in x.x11, which clipboard.x11, sokol.sapp,
-x.multiwindow and a compiler test declare. One declared once in the program is still that one,
+x.multiwindow and a compiler test declare (on the vlang tree of November 2026, the 4 references from
+the bindings x.x11 shares with those modules, `C.XNextEvent` and three more, stay undeclared,
+while each declaring module's own references link its own declaration). One declared once in the program is still that one,
 seen or not. A module sees a C type through the imports of any of its files, its tests apart,
 as the type is the program's; a `module main` directory of separate programs is no module
 here, and one with no `fn main`, which `v test` builds together, is one. (Type inference wants one type, so `c_struct` in infer.v still takes the nearest one
 with `nearest_type`, and none on a tie.)
-Not covered: a declaration in a test file counts for every file of its module, where a
-V type's does not (`test_private`, in `type_in_scope`). A non-test file whose module
-declares a C type only in a `_test.v` or `_test.c.v` file links that declaration, which
-its build never compiles, rather than one in a module it imports. The rule was the same
-before the nearest-declaration change, and no reference on the vlang tree at
-`ce4f978a` is linked this way.
+A C or JS declaration in a test file counts only for that test file (November 2026), as a
+V type's does (`test_private`, in `type_in_scope`): a non-test file whose module declares a
+C type only in a `_test.v` or `_test.c.v` file now looks further, in the modules it imports,
+and is undeclared when none of them declares it, where before it linked the test file's
+declaration, which its build never compiles.
 `u128` and `i128`, V3's 128-bit integers, are counted as primitives.
 
 **Types named in bodies (November 2026).** A `references` edge came only from a signature,
@@ -1159,6 +1182,38 @@ these two cases; the resolver's scope code was not read). 831 of the
 symbol shows no `referenced-by`, so "who uses this constant" can't be answered from the
 graph. On vlang no `references` edge goes to a constant or a global; only a call of a
 function one holds gives a `calls` edge to it (8 such edges to constants, 14 to globals).
+
+**Gaps a mutation run found (November 2026).** Six one-line changes planted in
+`resolve_edges` and `expand_edges` left every test passing because the changed code gave a
+better graph than the real one. Each case below was run on small sources. On the vlang tree
+each planted change left the graph byte-identical.
+
+- A generic static reached through a type parameter gets no types of its own:
+  `fn Maker.make[X](x X) string { return x.draw() }`, called as `T.make(Pen{})` in
+  `fn build[T]()` with `build[Maker]()`, leaves `x.draw()` open, where V calls `Pen.draw`.
+  `passes_own_params` (generics.v) only takes a method, and a static is recorded as a function.
+- A method call on a type parameter named like a runtime helper is marked undeclared:
+  `fn uniq[T](v T) { v.sys_write() }` with `uniq(Pen{})`, Pen declaring `sys_write`, gives an
+  undeclared `sys_write` instead of `Pen.sys_write`. The runtime-helper rule in `resolve_edges`
+  does not exclude method calls.
+- A call of a function-valued field of another generic struct stays an unresolved name:
+  `o.func()` in `fn (b Box[T]) call_other(o Other[T])`, where `Other[T]` has `func T` and T is a
+  function type, is `func` (extracted), while `b.func()` on Box's own field is undeclared.
+- An interface declared in two `module main` tests of one folder, whose id carries `@file`,
+  records no methods: `$if T is Speaker { x.speak() }` in `talk[T]`, called with `Dog` (which has
+  `speak()`) and `Cat` (which has `speak(n int)`), links both `speak` methods, where the same code
+  in an ordinary module links Dog's only. Both the owner computed for the interface's methods and
+  the lookup of their signatures drop or keep the `@file` wrongly.
+- A method an aliased type embeds is not linked in another build: `ssl.SSLConn` is `opn.Conn` in
+  `ssl_d_use_opn.v` and `mbd.Conn` in `ssl_notd_use_opn.v`, each embedding its module's `Base`
+  with `base_m`; `c.base_m()` on an `ssl.SSLConn` links `mbd.Base.base_m` only, and the
+  `-d use_opn` build's `opn.Base.base_m` gets no edge. The methods of each build's alias target
+  are collected from the type's own methods, not those it embeds.
+
+**A call of a function-valued field named like a function (November 2026).** In a module `lib`
+that declares `fn run()`, `s.run()` on a struct field `run fn ()` is linked to `lib.run` as
+extracted, in the same edge as a plain `run()` beside it, though it calls the field's value. Graphify `1a0e5fb`
+does the same.
 
 The raw edge is retained and `explain` reports ambiguous callers rather than
 inventing links. A future opt-in deep mode could run the checker over a whole

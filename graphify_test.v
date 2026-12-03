@@ -3760,6 +3760,27 @@ fn test_a_type_reference_stays_in_its_copy_of_v() {
 	assert 'a.vlib.builtin.i32' in to_of('shared.user.run'), refs.str()
 }
 
+// A C call and a conversion to a C type stay in their copy of V too: copy a's builtin declares
+// `fn C.zz` and `type C.Tt`, copy b's declares neither, so b's calls of them name no declaration
+// in its copy and are undeclared, while a's link a's
+fn test_a_c_call_and_a_c_conversion_stay_in_their_copy_of_v() {
+	app := 'module app\n\nfn run(x int) int {\n\t_ = C.Tt(x)\n\treturn C.zz()\n}\n'
+	root := write_tree('c_calls_in_copies_of_v', {
+		'a/vlib/builtin/c.c.v': 'module builtin\n\nfn C.zz() int\n\ntype C.Tt = int\n'
+		'b/vlib/builtin/int.v': 'module builtin\n\npub fn b_only() {}\n'
+		'a/app/app.v':          app
+		'b/app/app.v':          app
+	})
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	g := build_graph(Options{ root: root })
+	assert edge_rows(g, 'a.app.run', .calls) == ['a.app.run|C.Tt|calls|extracted|[4]|',
+		'a.app.run|C.zz|calls|extracted|[5]|'], edge_rows(g, 'a.app.run', .calls).str()
+	assert edge_rows(g, 'b.app.run', .calls) == ['b.app.run|C.Tt|calls|undeclared|[4]|',
+		'b.app.run|C.zz|calls|undeclared|[5]|'], edge_rows(g, 'b.app.run', .calls).str()
+}
+
 fn test_the_copies_of_v_are_the_folders_holding_vlib_builtin() {
 	// two or more copies, each once, at a folder boundary
 	assert copy_roots(['a/vlib/builtin/x.v', 'a/vlib/builtin/y.v', 'b/vlib/builtin/x.v', 'b/app/a.v']) == [
@@ -3975,6 +3996,73 @@ fn test_resolve_type_ref_picks_no_c_type_from_a_tie_or_none() {
 	assert resolve_type_ref(ref('C.XEvent'), by_name, site_of, imports) == none
 	tm := resolve_type_ref(ref('C.tm'), by_name, site_of, imports) or { panic('C.tm') }
 	assert tm.id == 'vlib.time.C.tm' && !tm.inferred
+}
+
+// Of a C type two modules declare, the one the reference's file imports is the pick, and a
+// pick among several is inferred
+fn test_resolve_type_ref_marks_a_c_type_picked_among_several_inferred() {
+	mut by_name := map[string][]TypeCand{}
+	by_name['timeval'] = [
+		TypeCand{
+			id:   'vlib.os.C.timeval'
+			mod:  'vlib.os'
+			file: 'vlib/os/fd.c.v'
+			c:    true
+		},
+		TypeCand{
+			id:   'vlib.time.C.timeval'
+			mod:  'vlib.time'
+			file: 'vlib/time/time.c.v'
+			c:    true
+		},
+	]
+	mut site_of := map[string]DeclSite{}
+	site_of['vlib.net.wait'] = DeclSite{
+		mod:  'vlib.net'
+		file: 'vlib/net/net.v'
+	}
+	imports := {
+		'vlib/net/net.v': ['time']
+	}
+	e := Edge{
+		from: 'vlib.net.wait'
+		to:   'C.timeval'
+		kind: .references
+		file: 'vlib/net/net.v'
+	}
+	tv := resolve_type_ref(e, by_name, site_of, imports) or { panic('C.timeval') }
+	assert tv.id == 'vlib.time.C.timeval' && tv.inferred, tv.str()
+}
+
+// With no site for the referencing declaration, the reference's own file is the caller's file:
+// its imports pick the C type
+fn test_resolve_type_ref_reads_the_edges_file_when_its_declaration_has_no_site() {
+	mut by_name := map[string][]TypeCand{}
+	by_name['timeval'] = [
+		TypeCand{
+			id:   'vlib.os.C.timeval'
+			mod:  'vlib.os'
+			file: 'vlib/os/fd.c.v'
+			c:    true
+		},
+		TypeCand{
+			id:   'vlib.time.C.timeval'
+			mod:  'vlib.time'
+			file: 'vlib/time/time.c.v'
+			c:    true
+		},
+	]
+	imports := {
+		'vlib/net/net.v': ['time']
+	}
+	e := Edge{
+		from: 'vlib.net.wait'
+		to:   'C.timeval'
+		kind: .references
+		file: 'vlib/net/net.v'
+	}
+	tv := resolve_type_ref(e, by_name, map[string]DeclSite{}, imports) or { panic('C.timeval') }
+	assert tv.id == 'vlib.time.C.timeval', tv.str()
 }
 
 fn test_a_c_type_reference_names_each_nearest_declaration() {
@@ -6158,7 +6246,7 @@ pub fn (d Doc) close() bool {
 	separate_member_ids(mut g)
 	resolve_edges(mut g)
 	calls := g.edges.filter(it.kind == .calls && it.from == 'prog.run')
-	assert calls.map(it.to).sorted() == ['prog.Doc.close@prog/p_nix.c.v',
+	assert calls.map(it.to) == ['prog.Doc.close@prog/p_nix.c.v',
 		'prog.Doc.close@prog/p_windows.c.v'], calls.str()
 	assert calls.all(it.provenance == .comptime), calls.str()
 }
@@ -7818,7 +7906,7 @@ fn open_dir() {
 	disambiguate_ids(mut g)
 	resolve_edges(mut g)
 	targets := g.edges.filter(it.kind == .calls && it.from == 'prog.main').map(it.to)
-	assert targets.sorted() == ['prog.open_dir@prog/dir_nix.c.v', 'prog.open_dir@prog/dir_windows.c.v'], targets.str()
+	assert targets == ['prog.open_dir@prog/dir_nix.c.v', 'prog.open_dir@prog/dir_windows.c.v'], targets.str()
 }
 
 fn test_calls_in_constant_global_and_field_initializers_come_from_their_declaration() {
@@ -10181,15 +10269,15 @@ fn via_value(x Unknown) {
 	}
 	// each OS's copy, with the call's own build
 	read := to('vlibc_read_file')
-	assert read.map(it.to).sorted() == ['vlib.builtin.linux_bare.vlibc_read_file',
+	assert read.map(it.to) == ['vlib.builtin.linux_bare.vlibc_read_file',
 		'vlib.builtin.macos_bare.vlibc_read_file'], calls.str()
 	assert read.all(it.provenance == .inferred && it.build == 'vlibc ?'), read.str()
 	// copies none of which is linux_bare's are each OS's all the same
-	assert to('two_copies').map(it.to).sorted() == ['vlib.builtin.freebsd_bare.two_copies',
-		'vlib.builtin.macos_bare.two_copies'], calls.str()
+	assert to('two_copies').map(it.to) == ['vlib.builtin.macos_bare.two_copies',
+		'vlib.builtin.freebsd_bare.two_copies'], calls.str()
 	// a method of the name is no candidate for a plain call: the two functions, not Rec's
-	assert to('vlibc_stat').map(it.to).sorted() == ['vlib.builtin.freebsd_bare.vlibc_stat',
-		'vlib.builtin.macos_bare.vlibc_stat'], calls.str()
+	assert to('vlibc_stat').map(it.to) == ['vlib.builtin.macos_bare.vlibc_stat',
+		'vlib.builtin.freebsd_bare.vlibc_stat'], calls.str()
 	// another module declares it too: not the bare builtin's
 	assert to('shared_name').map(it.to) == ['shared_name'], calls.str()
 	// a runtime helper stays one
@@ -10245,14 +10333,14 @@ fn test_a_call_into_the_bare_builtin_keeps_its_copies_alike_and_yields_to_nearer
 	// both files' calls on every copy, with the build either makes them in; a method of
 	// the name in vlib/other doesn't stop it
 	read2 := calls_of('vlib.os.read2')
-	assert read2.map(it.to).sorted() == copies, read2.str()
+	assert read2.map(it.to) == copies, read2.str()
 	assert read2.all(it.lines == [4, 5] && it.build == ''), read2.str()
 	// the parameter's call is its own, undeclared, in either order
 	for row in [['vlib.os.real_first', '4', '6'], ['vlib.os.value_first', '8', '5']] {
 		cs := calls_of(row[0])
 		real, value := row[1].int(), row[2].int()
 		linked := cs.filter(it.to in copies)
-		assert linked.map(it.to).sorted() == copies, cs.str()
+		assert linked.map(it.to) == copies, cs.str()
 		assert linked.all(it.lines == [real]), cs.str()
 		assert cs.any(it.to == 'vlibc_x' && it.provenance == .undeclared && it.lines == [value]), cs.str()
 	}
@@ -22325,4 +22413,1929 @@ fn test_an_extract_records_no_hash_for_a_file_it_cannot_read() {
 	assert (os.read_file(b) or { '' }) == '', 'the test could not make b.v unreadable'
 	g, _ := build_graph_resilient(root, '', scratch_dir('unreadable_out'))
 	assert g.file_hashes.keys() == ['a.v']
+}
+
+// EdgeChunks keeps its edges in push order across its chunks, and at, set and add_lines reach
+// the edge at the index they are given in any chunk, leaving the others as they were
+fn test_edge_chunks_keep_order_across_chunks() {
+	mut c := EdgeChunks{
+		chunk_len: 2
+	}
+	for i in 0 .. 5 {
+		c.push(Edge{ from: 'm.f', to: 'm.g${i}', kind: .calls, lines: [i + 1] })
+	}
+	assert c.len == 5
+	assert c.chunks.len == 3 && c.chunks.all(it.cap == 2)
+	mut tos := []string{}
+	for i in 0 .. c.len {
+		tos << c.at(i).to
+	}
+	assert tos == ['m.g0', 'm.g1', 'm.g2', 'm.g3', 'm.g4']
+	// index 3 is the second of the second chunk: a wrong chunk or a wrong place in it is
+	// another edge
+	c.set(3, Edge{
+		...c.at(3)
+		to: 'm.h'
+	})
+	c.add_lines(3, Edge{ lines: [9] })
+	assert c.at(3).to == 'm.h' && c.at(3).lines == [4, 9]
+	for i in [0, 1, 2, 4] {
+		assert c.at(i).to == 'm.g${i}' && c.at(i).lines == [i + 1], i.str()
+	}
+	// one edge of each chunk: the first, the middle and the last
+	for to in ['m.g0', 'm.g2', 'm.g4'] {
+		assert c.any(fn [to] (e Edge) bool {
+			return e.to == to
+		}), to
+	}
+	// and an edge that is not the first of its chunk
+	assert c.any(fn (e Edge) bool {
+		return e.to == 'm.h'
+	})
+	assert !c.any(fn (e Edge) bool {
+		return e.to == 'm.g3'
+	})
+}
+
+fn chunks_of(tos []string) EdgeChunks {
+	mut c := EdgeChunks{
+		chunk_len: 2
+	}
+	for to in tos {
+		c.push(Edge{ from: 'm.f', to: to, kind: .calls })
+	}
+	return c
+}
+
+fn old_edges(n int, cap int) []Edge {
+	mut a := []Edge{cap: cap}
+	for i in 0 .. n {
+		a << Edge{ from: 'm.old', to: 'm.old${i}', kind: .references }
+	}
+	return a
+}
+
+// write_into puts the edges into the buffer of the list it is given when they fit its capacity,
+// fewer or as many, and otherwise makes that list one new array of exactly their number; the
+// list holds only the new edges, in order, either way
+fn test_edge_chunks_write_into_reuses_the_buffer_they_fit() {
+	c := chunks_of(['m.a', 'm.b', 'm.c', 'm.d', 'm.e'])
+	want := ['m.a', 'm.b', 'm.c', 'm.d', 'm.e']
+	mut roomy := old_edges(7, 8)
+	roomy_data := roomy.data
+	c.write_into(mut roomy)
+	assert roomy.map(it.to) == want
+	assert roomy.data == roomy_data && roomy.cap == 8
+	mut exact := old_edges(2, 5)
+	exact_data := exact.data
+	c.write_into(mut exact)
+	assert exact.map(it.to) == want
+	assert exact.data == exact_data && exact.cap == 5
+	mut small := old_edges(4, 4)
+	small_data := small.data
+	c.write_into(mut small)
+	assert small.map(it.to) == want
+	assert small.data != small_data && small.cap == 5
+	mut emptied := old_edges(3, 3)
+	EdgeChunks{}.write_into(mut emptied)
+	assert emptied.len == 0
+	// the earlier edges past the new length are cleared, so that what they reference can be freed
+	assert buffer_of(roomy, 7)#[5..].all(it == Edge{}), buffer_of(roomy, 7).map(it.to).str()
+	assert buffer_of(emptied, 3).all(it == Edge{}), buffer_of(emptied, 3).map(it.to).str()
+}
+
+// buffer_of is the first `n` edges of the buffer of `a`, its length or not
+fn buffer_of(a []Edge, n int) []Edge {
+	mut view := a
+	unsafe {
+		view.len = n
+	}
+	return view.clone()
+}
+
+const generic_describe_src = "module codec
+
+pub struct Pen {}
+
+pub fn (p Pen) describe() string {
+	return ''
+}
+
+pub struct Ink {}
+
+pub fn (i Ink) describe() string {
+	return ''
+}
+
+pub fn show[T](t T) string {
+	return t.describe()
+}
+
+fn keep() {
+	show(Pen{})
+	show(Ink{})
+}
+"
+
+// resolve_edges writes the resolved edges into the buffer the parsed ones were in when they fit
+// it, and otherwise into one array of exactly their number: never a second buffer as long as
+// the graph's edges beside it, nor one doubled (expand_edges' list of the vlang graph's edges
+// once outgrew its capacity by about 100 edges, and doubled to 378 MiB). The edges are the same
+// either way.
+fn test_resolve_edges_writes_into_the_parsed_edges_buffer() {
+	syms, edges := extract_v_text(generic_describe_src, 'lib/codec/codec.v')
+	mut roomy := Graph{
+		symbols: syms
+		edges:   with_cap(edges, edges.len + 8)
+	}
+	roomy_data := roomy.edges.data
+	resolve_edges(mut roomy)
+	mut calls := roomy.edges.filter(it.kind == .calls && it.from == 'lib.codec.show').map(it.to)
+	calls.sort()
+	assert calls == ['lib.codec.Ink.describe', 'lib.codec.Pen.describe'], calls.str()
+	assert roomy.edges.data == roomy_data
+	mut exact := Graph{
+		symbols: syms
+		edges:   with_cap(edges, edges.len)
+	}
+	resolve_edges(mut exact)
+	// the expansion links one call to two methods, so there are more edges than were parsed
+	assert exact.edges.len > edges.len, 'the test needs more resolved edges than parsed ones'
+	assert exact.edges.cap == exact.edges.len
+	assert exact.edges.map(it.str()) == roomy.edges.map(it.str())
+	assert graph_of({
+		'lib/codec/codec.v': generic_describe_src
+	}).edges.map(it.str()) == roomy.edges.map(it.str())
+}
+
+// one chunk of an EdgeChunks is at most 4 MiB, far below the blocks of 64 MiB and more that Boehm
+// warned of in an extract of the vlang tree, and twice as many edges would pass it; a list made
+// with no chunk_len of its own takes it
+fn test_an_edge_chunk_holds_at_most_4_mib() {
+	assert u64(edge_chunk_len) * sizeof(Edge) <= 4 * 1024 * 1024, '${edge_chunk_len} edges of ${sizeof(Edge)} bytes'
+	assert u64(2 * edge_chunk_len) * sizeof(Edge) > 4 * 1024 * 1024, '${edge_chunk_len} edges of ${sizeof(Edge)} bytes'
+	mut c := EdgeChunks{}
+	c.push(Edge{})
+	assert c.chunks[0].cap == edge_chunk_len
+}
+
+// only the tests give an EdgeChunks a chunk_len of its own: every list the extract makes has
+// chunks of edge_chunk_len
+fn test_no_source_file_sets_a_chunk_len() {
+	mut read := 0
+	for f in os.ls(@DIR) or { []string{} } {
+		if !f.ends_with('.v') || f.ends_with('_test.v') {
+			continue
+		}
+		src := os.read_file(os.join_path(@DIR, f)) or { panic(err) }
+		assert !src.contains('chunk_len:'), f
+		read++
+	}
+	assert read > 10, 'the test read only ${read} source files'
+}
+
+// the call sites that give a generic function its types are read in every chunk of the resolved
+// edges: here show(Pen{}) is in the first and show(Ink{}) in the last, after more calls than a
+// chunk holds. The chunks are read in order, so Pen's edge comes before Ink's.
+fn test_the_call_sites_of_every_chunk_give_a_generic_function_its_types() {
+	filler := []int{len: edge_chunk_len + 100, init: index}.map('fn filler${it}() {\n\tkeep()\n}\n').join('\n')
+	src := generic_describe_src.replace('\tshow(Ink{})\n', '') + '\n' + filler +
+		'\nfn keep_ink() {\n\tshow(Ink{})\n}\n'
+	g := graph_of({
+		'lib/codec/codec.v': src
+	})
+	assert g.edges.len > 2 * edge_chunk_len, 'the test needs more edges than two chunks hold'
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.codec.show').map(it.to)
+	assert calls == ['lib.codec.Pen.describe', 'lib.codec.Ink.describe'], calls.str()
+}
+
+// A C struct two imported modules declare is referenced at both declarations, in the order
+// they are declared (a's file first), so graph.json writes the same edges in the same order
+// on every extract
+fn test_a_c_type_two_imports_declare_is_referenced_at_each_in_declaration_order() {
+	g := graph_of({
+		'lib/a/a.c.v':   'module a\n\npub struct C.Shared {\n\tx int\n}\n'
+		'lib/b/b.c.v':   'module b\n\npub struct C.Shared {\n\tx int\n}\n'
+		'lib/use/use.v': 'module use\n\nimport a\nimport b\n\nfn take(s &C.Shared) {}\n'
+	})
+	refs := g.edges.filter(it.kind == .references && it.from == 'lib.use.take')
+	assert refs.map(it.to) == ['lib.a.C.Shared', 'lib.b.C.Shared'], refs.str()
+}
+
+// A call of a C function several files declare (`fn C.puts`, split into ids per file by the
+// program in app/) reaches the nearest declarations, as a C type does (host_type_ref): the
+// caller's own file's, else one in a module it imports, each of them when it imports two; one
+// it can't see is no declaration of it. A conversion to a C type alias stays one edge.
+fn test_a_call_of_a_c_function_several_files_declare_reaches_the_nearest_declarations() {
+	g := extract_graph_of({
+		'lib/a/a.c.v':         'module a\n\nfn C.puts(s &char) int\n\npub fn say() {\n\tC.puts(c"a")\n}\n'
+		'lib/b/b.c.v':         'module b\n\nfn C.puts(s &char) int\n\npub fn say() {}\n'
+		'lib/c/c.c.v':         'module c\n\nfn C.puts(s &char) int\n\nfn C.solo() int\n\ntype C.DWORD = u32\n\nfn conv() {\n\t_ = C.DWORD(0)\n}\n'
+		'lib/u/u.v':           'module u\n\nimport b\n\nfn use() {\n\tb.say()\n\tC.puts(c"u")\n}\n'
+		'lib/w/w.v':           'module w\n\nimport a\nimport b\n\nfn use() {\n\ta.say()\n\tb.say()\n\tC.puts(c"w")\n\tC.puts(c"again")\n}\n'
+		'lib/z/z.v':           'module z\n\nfn use() {\n\tC.puts(c"z")\n\tC.solo()\n}\n'
+		'app/main.v':          'module main\n\nfn C.puts(s &char) int\n\nfn main() {\n\tC.puts(c"m")\n}\n'
+		// one function per platform, each copy calling it, on lines 6 and 7
+		'lib/p/p_linux.c.v':   'module p\n\nimport a\n\nfn go() {\n\tC.puts(c"l")\n}\n'
+		'lib/p/p_windows.c.v': 'module p\n\nimport a\n\nfn go() {\n\n\tC.puts(c"w")\n}\n'
+	})
+	puts := g.edges.filter(it.kind == .calls && it.to.starts_with('C.puts'))
+	puts_of := fn [puts] (from string) []string {
+		return puts.filter(it.from == from).map(it.to)
+	}
+	assert puts_of('lib.u.use') == ['C.puts@lib/b/b.c.v'], puts_of('lib.u.use').str()
+	assert puts_of('app.main') == ['C.puts@app/main.v'], puts_of('app.main').str()
+	assert puts_of('lib.w.use') == ['C.puts@lib/a/a.c.v', 'C.puts@lib/b/b.c.v'], puts_of('lib.w.use').str()
+	assert puts_of('lib.a.say') == ['C.puts@lib/a/a.c.v'], puts_of('lib.a.say').str()
+	assert puts_of('lib.z.use') == ['C.puts'], puts_of('lib.z.use').str()
+	// several declarations make each link a pick, as for a C type; one the caller sees none of is
+	// undeclared
+	assert puts.filter(it.to != 'C.puts').all(it.provenance == .inferred), puts.str()
+	assert puts.filter(it.to == 'C.puts').all(it.provenance == .undeclared), puts.str()
+	// a second call from one function adds its line to each edge, a call from each platform's copy
+	// of a function too
+	assert puts.filter(it.from == 'lib.w.use').all(it.lines == [9, 10]), puts.str()
+	assert puts.filter(it.from == 'lib.p.go').map('${it.to}${it.lines}') == ['C.puts@lib/a/a.c.v[6, 7]'], puts.str()
+	// a C function the program declares once is that one, though the caller can't see it
+	solo := g.edges.filter(it.kind == .calls && it.from == 'lib.z.use' && it.to.starts_with('C.solo'))
+	assert solo.map('${it.to}:${it.provenance}') == ['C.solo:extracted'], solo.str()
+	conv := g.edges.filter(it.kind == .calls && it.from == 'lib.c.conv')
+	assert conv.len == 1 && conv[0].to.starts_with('C.DWORD'), conv.str()
+}
+
+// A test file is its own program, built with its module's other files: its `fn C.puts` and
+// `type C.Handle` are no declarations for the module's other files, whose calls in a file that
+// declares neither reach the module file's, while the test reaches its own (ids split per file by
+// the program in app/)
+fn test_a_c_name_a_test_file_declares_is_no_declaration_for_the_modules_other_files() {
+	decls := 'fn C.puts(s &char) int\n\ntype C.Handle = voidptr\n\n'
+	g := extract_graph_of({
+		'lib/m/m.c.v':             'module m\n\n' + decls
+		'lib/m/use.v':             'module m\n\npub fn say(h C.Handle) {\n\tC.puts(c"m")\n}\n'
+		'lib/m/pressure_test.c.v': 'module m\n\n' + decls +
+			'fn test_p(h C.Handle) {\n\tC.puts(c"t")\n}\n'
+		'app/main.v':              'module main\n\n' + decls + 'fn main() {}\n'
+	})
+	of := fn [g] (from string, kind EdgeKind, name string) []string {
+		return g.edges.filter(it.from == from && it.kind == kind && it.to.starts_with(name)).map(it.to)
+	}
+	assert of('lib.m.say', .calls, 'C.puts') == ['C.puts@lib/m/m.c.v'], of('lib.m.say', .calls, 'C.puts').str()
+	assert of('lib.m.say', .references, 'C.Handle') == ['C.Handle@lib/m/m.c.v'], of('lib.m.say', .references, 'C.Handle').str()
+	assert of('lib.m.test_p', .calls, 'C.puts') == ['C.puts@lib/m/pressure_test.c.v'], of('lib.m.test_p',
+		.calls, 'C.puts').str()
+	assert of('lib.m.test_p', .references, 'C.Handle') == ['C.Handle@lib/m/pressure_test.c.v'], of('lib.m.test_p',
+		.references, 'C.Handle').str()
+}
+
+// A module that is no `module main` is one module however many `fn main` it holds (here one per
+// platform file): a C call in one of its files reaches the module's own declaration of the name,
+// nearer than one in a module the file imports (two test files declaring it split the ids)
+fn test_a_c_call_in_a_library_module_with_several_mains_takes_its_own_modules_declaration() {
+	decl := 'fn C.puts(s &char) int\n'
+	g := extract_graph_of({
+		'lib/a.c.v':       'module lib\n\n' + decl
+		'lib/b.v':         'module lib\n\nimport other\n\npub fn use() {\n\tC.puts(c"x")\n}\n'
+		'lib/m_linux.v':   'module lib\n\nfn main() {}\n'
+		'lib/m_windows.v': 'module lib\n\nfn main() {}\n'
+		'lib/t1_test.v':   'module lib\n\n' + decl + '\nfn test_1() {}\n'
+		'lib/t2_test.v':   'module lib\n\n' + decl + '\nfn test_2() {}\n'
+		'other/o.c.v':     'module other\n\n' + decl
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.use').map(it.to)
+	assert calls == ['C.puts@lib/a.c.v'], calls.str()
+}
+
+// probe_field_calls is the calls from `from`, as `to:provenance`, in order
+fn probe_field_calls(g Graph, from string) []string {
+	return g.edges.filter(it.kind == .calls && it.from == from).map('${it.to}:${it.provenance}')
+}
+
+// A field only the second of two embedded structs has is read through it: field_of looks in
+// every embed, not the first one that has no embed of the field's name
+fn test_a_field_only_the_second_embed_has_is_read_through_it() {
+	g := graph_of({
+		'lib/lib.v': 'module lib\n\nstruct Pen {}\n\nfn (p Pen) hello() {}\n\nstruct Ink {}\n\nfn (i Ink) hello() {}\n\nstruct Aa {\n\tx Pen\n}\n\nstruct Bb {\n\ty Ink\n}\n\nstruct Both {\n\tAa\n\tBb\n}\n\nfn use(v Both) {\n\tv.y.hello()\n}\n'
+	})
+	assert probe_field_calls(g, 'lib.use') == ['lib.Ink.hello:inferred'], probe_field_calls(g, 'lib.use').str()
+}
+
+// Two aliases that name each other, which V refuses, give a field no type, and the lookup ends:
+// field_of follows aliases and embeds embed_depth deep at most
+fn test_a_field_through_aliases_that_name_each_other_has_no_type_and_the_lookup_ends() {
+	g := graph_of({
+		'lib/lib.v': 'module lib\n\ntype Aa = Bb\n\ntype Bb = Aa\n\nfn use(v Aa) {\n\tv.x.hello()\n}\n'
+	})
+	assert probe_field_calls(g, 'lib.use').all(!it.contains('.hello') || it.starts_with('hello')), probe_field_calls(g,
+		'lib.use').str()
+}
+
+// A call of a JS function the program binds (`fn JS.alert`) is left to the JS host as before: the
+// C step that takes a `C.x(...)` call to its nearest declarations is for C names only
+fn test_a_call_of_a_js_function_is_not_taken_by_the_c_step() {
+	g := graph_of({
+		'lib/lib.js.v': 'module lib\n\nfn JS.alert(s string)\n\nfn use() {\n\tJS.alert("x")\n}\n'
+	})
+	assert probe_field_calls(g, 'lib.use') == ['JS.alert:extracted'], probe_field_calls(g, 'lib.use').str()
+}
+
+// A field of a value whose type is a type parameter is not read from a struct that has the
+// parameter's name: in `fn f[T](x T)` beside `struct T { pen Pen }`, `x.pen` of the instance
+// `f(S{})` is S's Ink (V runs Ink.hello), so field_of gives `T` no fields and no call reaches
+// Pen.hello; the same for a generic struct's field `v T`
+fn test_a_field_of_a_type_parameter_is_not_read_from_a_struct_of_its_name() {
+	common := 'module lib\n\nstruct Pen {}\n\nfn (p Pen) hello() {}\n\nstruct Ink {}\n\nfn (i Ink) hello() {}\n\nstruct T {\n\tpen Pen\n}\n\nstruct S {\n\tpen Ink\n}\n\n'
+	in_fn := graph_of({
+		'lib/lib.v': common + 'fn f[T](x T) {\n\tx.pen.hello()\n}\n\nfn use() {\n\tf(S{})\n}\n'
+	})
+	fn_calls := probe_field_calls(in_fn, 'lib.f')
+	assert fn_calls.len == 1 && !fn_calls[0].starts_with('lib.Pen.hello'), fn_calls.str()
+	in_struct := graph_of({
+		'lib/lib.v': common + 'struct Box[T] {\n\tv T\n}\n\nfn (b Box[T]) go() {\n\tb.v.pen.hello()\n}\n\nfn use() {\n\tb := Box[S]{}\n\tb.go()\n}\n'
+	})
+	struct_calls := probe_field_calls(in_struct, 'lib.Box[T].go')
+	assert struct_calls.len == 1 && !struct_calls[0].starts_with('lib.Pen.hello'), struct_calls.str()
+}
+
+// c_binding_callee, which types the value of a `C.name(...)` call, answers only with the id every
+// declaration of the name shares: a pick among split ids is resolve_edges' (see its C step)
+fn test_c_binding_callee_answers_only_with_an_id_every_declaration_shares() {
+	e := Edge{
+		from: 'm.f'
+		to:   'C.puts'
+		kind: .calls
+	}
+	shared := {
+		'C.puts': [CallCand{
+			id:   'C.puts'
+			file: 'a.c.v'
+		}, CallCand{
+			id:   'C.puts'
+			file: 'b.c.v'
+		}]
+	}
+	assert (c_binding_callee(e, shared) or { CallResolution{} }).id == 'C.puts'
+	split := {
+		'C.puts': [CallCand{
+			id:   'C.puts@a.c.v'
+			file: 'a.c.v'
+		}, CallCand{
+			id:   'C.puts@b.c.v'
+			file: 'b.c.v'
+		}]
+	}
+	assert c_binding_callee(e, split) == none
+}
+
+// A `C.name(...)` call whose declarations a program or a test file splits into several ids still
+// has the type they all return, as V's call does whichever declaration the file sees: a method
+// called on its value is linked (vlib/v/util/machosign: `C.mmap(...)`, then `.vbytes(n)`)
+fn test_a_c_call_whose_split_declarations_agree_on_the_return_type_has_that_type() {
+	builtin := 'module builtin\n\npub fn (p voidptr) vb(n int) int {\n\treturn n\n}\n\npub fn (p charptr) vb(n int) int {\n\treturn n\n}\n'
+	use := 'module m\n\nfn C.mk() voidptr\n\npub fn use() int {\n\tp := C.mk()\n\treturn p.vb(4)\n}\n'
+	by_program := extract_graph_of({
+		'vlib/builtin/v.v': builtin
+		'prog/main.v':      'module main\n\nfn C.mk() voidptr\n\nfn main() {}\n'
+		'vlib/m/m.c.v':     use
+	})
+	rows := edge_rows(by_program, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert rows == ['vlib.m.use|vlib.builtin.voidptr.vb|calls|inferred|[7]|'], rows.str()
+	by_test := extract_graph_of({
+		'vlib/builtin/v.v': builtin
+		'vlib/m/m_test.v':  'module m\n\nfn C.mk() voidptr\n\nfn test_mk() {}\n'
+		'vlib/m/m.c.v':     use
+	})
+	trows := edge_rows(by_test, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert trows == ['vlib.m.use|vlib.builtin.voidptr.vb|calls|inferred|[7]|'], trows.str()
+	// a pointer to a builtin type agrees across modules too: `&u8` is u8 wherever it is read
+	ptr := extract_graph_of({
+		'vlib/builtin/v.v': 'module builtin\n\npub fn (p voidptr) vb(n int) int {\n\treturn n\n}\n\npub fn (p &u8) vb(n int) int {\n\treturn n\n}\n'
+		'prog/main.v':      'module main\n\nfn C.mk() &u8\n\nfn main() {}\n'
+		'vlib/m/m.c.v':     'module m\n\nfn C.mk() &u8\n\npub fn use() int {\n\tp := C.mk()\n\treturn p.vb(4)\n}\n'
+	})
+	prows := edge_rows(ptr, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert prows == ['vlib.m.use|vlib.builtin.u8.vb|calls|inferred|[7]|'], prows.str()
+	// a qualified type agrees across modules when each reads it as the same declaration: `q.Foo`
+	// is q's Foo in the program and in m, so the call is q's Foo, not m's own Foo nearby
+	qual := extract_graph_of({
+		'vlib/q/q.v':   'module q\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n'
+		'prog/main.v':  'module main\n\nimport q\n\nfn C.mk() q.Foo\n\nfn main() {}\n'
+		'vlib/m/m.c.v': 'module m\n\nimport q\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n\nfn C.mk() q.Foo\n\npub fn use() {\n\tC.mk().go()\n}\n'
+	})
+	qrows := edge_rows(qual, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert qrows == ['vlib.m.use|vlib.q.Foo.go|calls|inferred|[12]|'], qrows.str()
+}
+
+// One declaration of three that returns another type gives the call no type, wherever it comes
+// among them: each of the three files holds the odd one in turn
+fn test_a_c_call_one_of_three_split_declarations_disagrees_with_has_no_type() {
+	builtin := 'module builtin\n\npub fn (p voidptr) vb(n int) int {\n\treturn n\n}\n\npub fn (p charptr) vb(n int) int {\n\treturn n\n}\n'
+	for odd in 0 .. 3 {
+		mut rets := ['voidptr', 'voidptr', 'voidptr']
+		rets[odd] = 'charptr'
+		g := extract_graph_of({
+			'vlib/builtin/v.v': builtin
+			'aprog/main.v':     'module main\n\nfn C.mk() ${rets[0]}\n\nfn main() {}\n'
+			'bprog/main.v':     'module main\n\nfn C.mk() ${rets[1]}\n\nfn main() {}\n'
+			'vlib/m/m.c.v':     'module m\n\nfn C.mk() ${rets[2]}\n\npub fn use() int {\n\tp := C.mk()\n\treturn p.vb(4)\n}\n'
+		})
+		rows := edge_rows(g, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+		assert rows == ['vlib.m.use|vb|calls|extracted|[7]|'], 'odd ${odd}: ${rows}'
+	}
+}
+
+// Split declarations of a C function that return different types give its call no type: which
+// one V compiles depends on the file, and a method of either would be a guess
+fn test_a_c_call_whose_split_declarations_return_different_types_has_no_type() {
+	g := extract_graph_of({
+		'vlib/builtin/v.v': 'module builtin\n\npub fn (p voidptr) vb(n int) int {\n\treturn n\n}\n\npub fn (p charptr) vb(n int) int {\n\treturn n\n}\n'
+		'prog/main.v':      'module main\n\nfn C.mk() charptr\n\nfn main() {}\n'
+		'vlib/m/m.c.v':     'module m\n\nfn C.mk() voidptr\n\npub fn use() int {\n\tp := C.mk()\n\treturn p.vb(4)\n}\n'
+	})
+	rows := edge_rows(g, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert rows == ['vlib.m.use|vb|calls|extracted|[7]|'], rows.str()
+	// a declaration that returns nothing differs from one that returns a type, after it too
+	void := extract_graph_of({
+		'vlib/builtin/v.v': 'module builtin\n\npub fn (p voidptr) vb(n int) int {\n\treturn n\n}\n\npub fn (p charptr) vb(n int) int {\n\treturn n\n}\n'
+		'prog/main.v':      'module main\n\nfn C.mk() voidptr\n\nfn main() {}\n'
+		'vlib/m/m.c.v':     'module m\n\nfn C.mk()\n\npub fn use() int {\n\tp := C.mk()\n\treturn p.vb(4)\n}\n'
+	})
+	vrows := edge_rows(void, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert vrows == ['vlib.m.use|vb|calls|extracted|[7]|'], vrows.str()
+}
+
+// The same spelling of a return type is no agreement when the declarations' modules read it as
+// different types: `Foo` in the program is its own Foo, in m m.Foo, so the call has no type from
+// them, and `go` on its value is left to locality, which takes m's own (the program's declaration
+// comes first: a type taken from it would link the program's Foo.go)
+fn test_a_c_call_whose_split_declarations_name_different_types_alike_has_no_type() {
+	g := extract_graph_of({
+		'aprog/main.v': 'module main\n\nstruct Foo {}\n\nfn (f Foo) go() {}\n\nfn C.mk() Foo\n\nfn main() {}\n'
+		'vlib/m/m.c.v': 'module m\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n\nfn C.mk() Foo\n\npub fn use() {\n\tC.mk().go()\n}\n'
+	})
+	rows := edge_rows(g, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert rows == ['vlib.m.use|vlib.m.Foo.go|calls|inferred|[10]|'], rows.str()
+	// and so for a pointer to each: `&Foo` is read as the type behind the `&`
+	ptr := extract_graph_of({
+		'aprog/main.v': 'module main\n\nstruct Foo {}\n\nfn (f Foo) go() {}\n\nfn C.mk() &Foo\n\nfn main() {}\n'
+		'vlib/m/m.c.v': 'module m\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n\nfn C.mk() &Foo\n\npub fn use() {\n\tC.mk().go()\n}\n'
+	})
+	prows := edge_rows(ptr, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert prows == ['vlib.m.use|vlib.m.Foo.go|calls|inferred|[10]|'], prows.str()
+	// and for a function type that returns each: `fn () Foo` is no named type, read in its module
+	fnt := extract_graph_of({
+		'aprog/main.v': 'module main\n\nstruct Foo {}\n\nfn (f Foo) go() {}\n\nfn C.mk() fn () Foo\n\nfn main() {}\n'
+		'vlib/m/m.c.v': 'module m\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n\nfn C.mk() fn () Foo\n\npub fn use() {\n\tf := C.mk()\n\tf().go()\n}\n'
+	})
+	frows := edge_rows(fnt, 'vlib.m.use', .calls).filter(it.contains('go|'))
+	assert frows == ['vlib.m.use|vlib.m.Foo.go|calls|inferred|[11]|'], frows.str()
+}
+
+// A return type that is no single named type, `[]Foo`, agrees only between declarations of one
+// module: the program's `[]Foo` holds its own Foo. A C call no file declares has no type either.
+fn test_a_c_call_whose_split_declarations_return_arrays_of_types_alike_has_no_type() {
+	g := extract_graph_of({
+		'aprog/main.v': 'module main\n\nstruct Foo {}\n\nfn (f Foo) go() {}\n\nfn C.mk() []Foo\n\nfn main() {}\n'
+		'vlib/m/m.c.v': 'module m\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n\nfn C.mk() []Foo\n\npub fn use() {\n\tC.mk()[0].go()\n\tC.nope().go()\n}\n'
+	})
+	rows := edge_rows(g, 'vlib.m.use', .calls).filter(!it.contains('|C.'))
+	assert rows == ['vlib.m.use|vlib.m.Foo.go|calls|inferred|[10, 11]|'], rows.str()
+	// a map of them, and a generic struct of them, are no single named type either, though their
+	// spelling starts like one: `map[string]Foo` and `Box[Foo]` hold each module's own Foo
+	for ret, use in {
+		'map[string]Foo': '\tm := C.mk()\n\tm["a"].go()\n'
+		'Box[Foo]':       '\tC.mk().v.go()\n'
+	} {
+		box := 'pub struct Box[T] {\npub:\n\tv T\n}\n\n'
+		mg := extract_graph_of({
+			'aprog/main.v': 'module main\n\nstruct Foo {}\n\nfn (f Foo) go() {}\n\n${box}fn C.mk() ${ret}\n\nfn main() {}\n'
+			'vlib/m/m.c.v': 'module m\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n\n${box}fn C.mk() ${ret}\n\npub fn use() {\n${use}}\n'
+		})
+		mrows := edge_rows(mg, 'vlib.m.use', .calls).filter(it.contains('go|'))
+		assert mrows.len == 1 && !mrows[0].contains('aprog'), '${ret}: ${mrows}'
+	}
+	// and in one module too: the programs of a `module main` folder each declare their own Foo, so
+	// bprog's `[]Foo` is not aprog's, and bprog's call reaches its own Foo.go
+	for ret, use in {
+		'[]Foo':          '\tC.mk()[0].go()\n'
+		'map[string]Foo': '\tm := C.mk()\n\tm["a"].go()\n'
+	} {
+		pg := extract_graph_of({
+			'progs/aprog.v': 'module main\n\nstruct Foo {}\n\nfn (f Foo) go() {}\n\nfn C.mk() ${ret}\n\nfn main() {}\n'
+			'progs/bprog.v': 'module main\n\nstruct Foo {}\n\nfn (f Foo) go() {}\n\nfn C.mk() ${ret}\n\nfn main() {\n${use}}\n'
+		})
+		prows := pg.edges.filter(it.kind == .calls && it.from.contains('bprog') && it.to.contains('go'))
+			.map('${it.to}|${it.provenance}')
+		assert prows.len == 1 && prows[0].contains('bprog'), '${ret}: ${prows}'
+	}
+	// an array does not agree even between two files of one program, whose `[]u8` is the same:
+	// the call has no type, and `.clone()` on it stays the unresolved name, not one of builtin's
+	// two clone methods
+	arr := extract_graph_of({
+		'vlib/builtin/v.v': 'module builtin\n\npub fn (a array) clone() array {\n\treturn a\n}\n\npub fn (s string) clone() string {\n\treturn s\n}\n'
+		'aprog/a.v':        'module main\n\nfn C.mk() []u8\n'
+		'aprog/b.v':        'module main\n\nfn C.mk() []u8\n'
+		'aprog/main.v':     'module main\n\nfn main() {\n\tC.mk().clone()\n}\n'
+	})
+	arows := edge_rows(arr, 'aprog.main', .calls).filter(!it.contains('|C.mk'))
+	assert arows == ['aprog.main|clone|calls|extracted|[4]|'], arows.str()
+}
+
+// `Perm.zero()` is V's own method on a @[flag] enum. A file that declares Perm twice, under the
+// branches of a top-level `$if`, flagged in one of them, compiles the call only in the flagged
+// build, so it is V's there, whichever branch comes first
+fn test_zero_on_an_enum_one_file_declares_flagged_in_one_branch_is_vs_own() {
+	flag := '\t@[flag]\n\tenum Perm {\n\t\tr\n\t\tw\n\t}\n'
+	plain := '\tenum Perm {\n\t\tr\n\t\tw\n\t}\n'
+	for first in [flag, plain] {
+		second := if first == flag { plain } else { flag }
+		g := graph_of({
+			'lib/perm.v': 'module lib\n\n\$if linux {\n' + first + '} \$else {\n' + second +
+				'}\n\nfn use() {\n\t_ = Perm.zero()\n}\n'
+		})
+		calls := g.edges.filter(it.kind == .calls && it.from == 'lib.use').map('${it.to}:${it.provenance}')
+		assert calls == ['Perm__static__zero:undeclared'], calls.str()
+	}
+	// declared once, plain, the enum has no zero() of V's
+	g := graph_of({
+		'lib/perm.v': 'module lib\n\n' + plain.replace('\t', '') + '\nfn use() {\n\t_ = Perm.zero()\n}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.use').map('${it.to}:${it.provenance}')
+	assert calls == ['Perm__static__zero:extracted'], calls.str()
+}
+
+// A struct declared once per platform file, each embedding a different module's Base: `v.Base`
+// names a different type in each build, so it has none here, as `v.hi()` has no one method. A
+// struct whose copies embed the same Base keeps it.
+fn test_an_embed_each_platform_copy_names_differently_gives_the_field_no_type() {
+	base := 'pub struct Base {\npub:\n\tx int\n}\n\npub fn (s Base) hi() {}\n'
+	g := graph_of({
+		'lib/a/a.v':         'module a\n\n' + base
+		'lib/b/b.v':         'module b\n\n' + base
+		'lib/c/c_linux.v':   'module c\n\nimport a\n\nstruct Both {\n\ta.Base\n}\n\nstruct Same {\n\ta.Base\n}\n'
+		'lib/c/c_windows.v': 'module c\n\nimport a\nimport b\n\nstruct Both {\n\tb.Base\n}\n\nstruct Same {\n\ta.Base\n}\n'
+		'lib/c/c.v':         'module c\n\nfn both(v Both) {\n\tv.Base.hi()\n}\n\nfn same(v Same) {\n\tv.Base.hi()\n}\n'
+	})
+	both := g.edges.filter(it.kind == .calls && it.from == 'lib.c.both').map(it.to)
+	assert both == ['hi'], both.str()
+	same := g.edges.filter(it.kind == .calls && it.from == 'lib.c.same').map(it.to)
+	assert same == ['lib.a.Base.hi'], same.str()
+}
+
+// A generic struct's method reaches the method of each instance its owners' fields give it, in the
+// order those fields are declared: Holder's `a Box[Pen]`, then `b Box[Ink]`
+fn test_a_generic_structs_method_reaches_each_field_instance_in_declaration_order() {
+	g := graph_of({
+		'lib/box/box.v': 'module box\n\nstruct Pen {}\n\nfn (p Pen) describe() {}\n\nstruct Ink {}\n\nfn (i Ink) describe() {}\n\nstruct Box[T] {\n\titem T\n}\n\nfn (b Box[T]) show() {\n\tb.item.describe()\n}\n\nstruct Holder {\n\ta Box[Pen]\n\tb Box[Ink]\n}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.box.Box[T].show').map(it.to)
+	assert calls == ['lib.box.Pen.describe', 'lib.box.Ink.describe'], calls.str()
+}
+
+// `T.make()` with T given Aaa and then Bbb reaches each instance's static, in the order of the
+// call sites that give T its types
+fn test_a_static_on_a_type_parameter_reaches_each_instance_in_call_site_order() {
+	g := graph_of({
+		'p/main.v': 'module main\n\nstruct Aaa {}\n\nfn Aaa.make() string {\n\treturn "a"\n}\n\nstruct Bbb {}\n\nfn Bbb.make() string {\n\treturn "b"\n}\n\nfn build[T]() string {\n\treturn T.make()\n}\n\nfn main() {\n\tprintln(build[Aaa]())\n\tprintln(build[Bbb]())\n}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'p.build')
+	assert calls.map('${it.to}:${it.provenance}') == ['p.Aaa__static__make:inferred',
+		'p.Bbb__static__make:inferred'], calls.str()
+}
+
+// a call guessed by name and then made again on a receiver of a known type is one edge, and that
+// edge is extracted: the second call settles what the first one guessed
+fn test_a_guessed_call_made_again_on_a_known_receiver_is_extracted() {
+	head := 'module lib
+
+struct Foo {}
+
+fn (f Foo) run() {}
+
+fn run() {}
+
+fn go(x Unknown) {
+	x.run()
+'
+	guessed := graph_of({
+		'lib/lib.v': head + '}\n'
+	}).edges.filter(it.kind == .calls && it.from == 'lib.go')
+	assert guessed.map(it.to) == ['lib.Foo.run'], guessed.str()
+	assert guessed[0].provenance == .inferred
+	both := graph_of({
+		'lib/lib.v': head + '	f := Foo{}\n	f.run()\n}\n'
+	}).edges.filter(it.kind == .calls && it.from == 'lib.go')
+	assert both.map(it.to) == ['lib.Foo.run'], both.str()
+	assert both[0].provenance == .extracted
+	assert both[0].lines.len == 2, both[0].lines.str()
+}
+
+// a chain of methods with type parameters of their own is followed to its end: run gives Enc.put
+// its X (Pen) only once t.put is linked, and Pen.put2 its W (Ink) only once x.put2 is linked in turn,
+// a second pass later, so w.draw() in Pen.put2 is Ink's. Other.put, Other.put2 and Chalk.draw keep a
+// lookup by name from answering any of the three calls.
+fn test_a_chain_of_methods_with_own_type_parameters_is_followed_to_its_end() {
+	g := graph_of({
+		'lib/codec/codec.v': "module codec
+
+pub struct Ink {}
+
+pub fn (i Ink) draw() string {
+	return ''
+}
+
+pub struct Chalk {}
+
+pub fn (c Chalk) draw() string {
+	return ''
+}
+
+pub struct Pen {}
+
+pub fn (p Pen) put2[W](w W) string {
+	return w.draw()
+}
+
+pub struct Other {}
+
+pub fn (o Other) put2[W](w W) string {
+	return ''
+}
+
+pub fn (o Other) put[X](x X) string {
+	return ''
+}
+
+pub struct Enc {}
+
+pub fn (e Enc) put[X](x X) string {
+	return x.put2(Ink{})
+}
+
+pub fn run[T](t T) string {
+	return t.put(Pen{})
+}
+
+fn keep() {
+	run(Enc{})
+}
+"
+	})
+	run := g.edges.filter(it.kind == .calls && it.from == 'lib.codec.run').map('${it.to}:${it.provenance}')
+	assert run == ['lib.codec.Enc.put:inferred'], run.str()
+	put := g.edges.filter(it.kind == .calls && it.from == 'lib.codec.Enc.put').map('${it.to}:${it.provenance}')
+	assert put == ['lib.codec.Pen.put2:inferred'], put.str()
+	draw := g.edges.filter(it.kind == .calls && it.from == 'lib.codec.Pen.put2').map('${it.to}:${it.provenance}')
+	assert draw == ['lib.codec.Ink.draw:inferred'], draw.str()
+}
+
+// `T.make()` on a type parameter whose only instance is an enum declaring no `make` is not one V
+// generates (V writes `from` and `from_string` only), so the call stays open, not undeclared
+fn test_a_static_call_v_does_not_generate_on_an_enum_instance_stays_open() {
+	g := extract_graph_of({
+		'p/a.v': 'module main
+
+enum Color {
+	red
+	green
+}
+
+fn grpa_build[T]() string {
+	return T.make()
+}
+
+fn main() {
+	grpa_build[Color]()
+}
+'
+	})
+	assert static_calls(g, 'grpa_build') == ['T__static__make:extracted']
+}
+
+// in a method of a generic struct, a static call on a type that is not one of its type parameters,
+// `Missing.make()`, is not a call on the struct's instances: it is not linked to Color.make although
+// Box is instantiated with Color. Not compiled: Missing is outside the graph
+fn test_a_static_call_on_a_type_that_is_no_type_parameter_is_not_linked_to_the_instances() {
+	g := extract_graph_of({
+		'p/a.v': 'module main
+
+struct Color {}
+
+fn Color.make() string {
+	return "Color.make"
+}
+
+struct Box[U] {
+	v U
+}
+
+fn (b Box[U]) grpa_show() string {
+	return Missing.make()
+}
+
+fn main() {
+	b := Box[Color]{}
+	b.grpa_show()
+}
+'
+	})
+	assert static_calls(g, 'grpa_show') == ['Missing__static__make:extracted']
+}
+
+// a struct whose name holds `__static__` and starts with a type parameter's letter,
+// `T__static__make{}` (V accepts the name), is a type the function names, not a static call on T:
+// the reference stays one and Color.make, the instance's static, is not called. Not compiled: the
+// struct is declared outside the graph
+fn test_a_type_named_like_a_static_call_is_not_taken_for_one() {
+	g := extract_graph_of({
+		'p/a.v': 'module main
+
+struct Color {}
+
+fn Color.make() string {
+	return "Color.make"
+}
+
+fn grpa_named[T]() string {
+	x := T__static__make{}
+	return typeof(x).name
+}
+
+fn main() {
+	grpa_named[Color]()
+}
+'
+	})
+	edges := g.edges.filter(it.from.all_before('@').all_after_last('.') == 'grpa_named'
+		&& it.to.contains('make')).map('${it.to}:${it.kind}:${it.provenance}')
+	assert edges == ['T__static__make:references:extracted'], edges.str()
+}
+
+// A call on what a method of a type parameter returns, `m.get().name()`, reaches the method of
+// every instance's result, not only the first or the last one found.
+fn test_a_chained_call_on_a_type_parameter_reaches_the_method_of_every_instance() {
+	g := graph_of({
+		'lib/c/c.v': 'module c\n\nstruct Aaa {}\n\nfn (a Aaa) name() string {\n\treturn ""\n}\n\nstruct Bbb {}\n\nfn (b Bbb) name() string {\n\treturn ""\n}\n\nstruct Ccc {}\n\nfn (c Ccc) name() string {\n\treturn ""\n}\n\nstruct Box[T] {\n\titem T\n}\n\nfn (b Box[T]) get() T {\n\treturn b.item\n}\n\nfn read[M](m M) string {\n\treturn m.get().name()\n}\n\nfn run() {\n\tread(Box[Aaa]{})\n\tread(Box[Bbb]{})\n\tread(Box[Ccc]{})\n}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.c.read'
+		&& it.to.all_after_last('.') == 'name')
+	assert calls.map(it.to) == ['lib.c.Aaa.name', 'lib.c.Bbb.name', 'lib.c.Ccc.name'], calls.str()
+	assert calls.all(it.provenance == .inferred && it.lines == [30]), calls.str()
+}
+
+// A call in a field loop that no field answers is resolved by name, and reaches every platform
+// copy of the method; each copy with type parameters of its own takes the call's argument type,
+// so the call on that parameter inside each copy is linked.
+fn test_a_field_loop_call_no_field_answers_gives_each_platform_copy_its_type() {
+	g := extract_graph_of({
+		'prog/main.v':        'module main\n\nstruct Pen {}\n\nfn (p Pen) show() {}\n\nstruct Decoy {}\n\nfn (d Decoy) show() {}\n\nstruct Gadget {}\n\nstruct Box {\n\tn int\n\tg Gadget\n}\n\nstruct Bag {}\n\nfn main() {\n\trun(Box{})\n}\n'
+		'prog/p_nix.c.v':     'module main\n\nfn (b Bag) put[X](x X) {\n\tx.show()\n}\n\nfn run[T](x T) {\n\t\$for field in T.fields {\n\t\tx.\$(field.name).put(Pen{})\n\t}\n}\n'
+		'prog/p_windows.c.v': 'module main\n\nfn (b Bag) put[X](x X) {\n\tx.show()\n}\n'
+	})
+	run_calls := g.edges.filter(it.kind == .calls && it.from.all_before('@') == 'prog.run')
+	assert run_calls.map(it.to) == ['prog.Bag.put@prog/p_nix.c.v', 'prog.Bag.put@prog/p_windows.c.v'], run_calls.str()
+	for copy in ['prog.Bag.put@prog/p_nix.c.v', 'prog.Bag.put@prog/p_windows.c.v'] {
+		calls := g.edges.filter(it.kind == .calls && it.from == copy)
+		assert calls.len == 1 && calls[0].to == 'prog.Pen.show'
+			&& calls[0].provenance == .inferred && calls[0].lines == [4], '${copy}: ${calls}'
+	}
+}
+
+// A call of a field of a type parameter's type, `l.func()` with `func T`, is said to call the
+// value the field holds (undeclared) only when an instance of T is a function type; with no
+// instance known it stays as extracted.
+fn test_a_called_field_of_a_type_parameter_with_no_instance_stays_as_extracted() {
+	g := graph_of({
+		'lib/h/h.v': 'module h\n\nstruct Box[T] {\n\tfunc T\n}\n\nfn (b Box[T]) call() {\n\tb.func()\n}\n\nstruct Lone[T] {\n\tfunc T\n}\n\nfn (l Lone[T]) call() {\n\tl.func()\n}\n\nfn run() {\n\tb := Box[fn ()]{\n\t\tfunc: fn () {}\n\t}\n\tb.call()\n}\n'
+	})
+	held := g.edges.filter(it.kind == .calls && it.from == 'lib.h.Box[T].call')
+	assert held.len == 1 && held[0].to == 'func' && held[0].provenance == .undeclared, held.str()
+	lone := g.edges.filter(it.kind == .calls && it.from == 'lib.h.Lone[T].call')
+	assert lone.len == 1 && lone[0].to == 'func' && lone[0].provenance == .extracted, lone.str()
+}
+
+// A field loop's call is joined only to a calls edge of the same caller and callee, never to a
+// references edge that happens to have the same ends (`y frob`, an unresolved type, and a
+// `frob()` call that no field answers).
+fn test_a_field_loop_call_never_joins_a_references_edge_with_the_same_ends() {
+	g := graph_of({
+		'lib/m/m.v': 'module m\n\nstruct Gadget {}\n\nstruct Box {\n\tn int\n\tg Gadget\n}\n\nfn refs(x Box, y frob) {\n\t\$for field in Box.fields {\n\t\tx.\$(field.name).frob()\n\t}\n}\n'
+	})
+	to_frob := g.edges.filter(it.from == 'lib.m.refs' && it.to == 'frob')
+	calls := to_frob.filter(it.kind == .calls)
+	refs := to_frob.filter(it.kind == .references)
+	assert calls.len == 1 && calls[0].lines == [12], to_frob.str()
+	assert refs.len == 1 && refs[0].lines.len == 0, to_frob.str()
+}
+
+// A field loop's call joins the first edge already there to the same callee: `p.show()`
+// (extracted, line 24) takes the loop's line 27, and the expansion of `v.show()` (inferred,
+// line 25) keeps only its own.
+fn test_a_field_loop_call_joins_the_first_edge_to_its_callee() {
+	g := graph_of({
+		'lib/m/m.v': 'module m\n\nstruct Pen {}\n\nfn (p Pen) show() {}\n\nstruct Decoy {}\n\nfn (d Decoy) show() {}\n\nstruct Box {\n\tg Pen\n}\n\nfn refs(x Box, p Pen) {\n\tf := p.show\n\t_ = f\n\t\$for field in Box.fields {\n\t\tx.\$(field.name).show()\n\t}\n}\n\nfn dup[T](v T, p Pen, x Box) {\n\tp.show()\n\tv.show()\n\t\$for field in Box.fields {\n\t\tx.\$(field.name).show()\n\t}\n}\n\nfn run() {\n\tdup(Pen{}, Pen{}, Box{})\n}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.m.dup' && it.to == 'lib.m.Pen.show')
+	assert calls.len == 2, calls.str()
+	extracted := calls.filter(it.provenance == .extracted)
+	inferred := calls.filter(it.provenance == .inferred)
+	assert extracted.len == 1 && extracted[0].lines == [24, 27], calls.str()
+	assert inferred.len == 1 && inferred[0].lines == [25], calls.str()
+}
+
+fn grpc_calls(g Graph, from string) []string {
+	return g.edges.filter(it.kind == .calls && it.from == from).map('${it.to}:${it.provenance}')
+}
+
+fn test_a_c_conversion_of_an_unbound_name_reaches_no_v_declaration() {
+	// `C.Handle(1)` and `C.close(1)` name the C namespace, which the program binds nowhere:
+	// both are undeclared, not the V alias `Handle` or the V method `Sock.close` of the
+	// same short name
+	g := graph_of({
+		'm/a.v': 'module m\n\ntype Handle = int\n\nstruct Sock {}\n\nfn (s Sock) close() {}\n\nfn f() {\n\t_ := C.Handle(1)\n\tC.close(1)\n}\n'
+	})
+	calls := grpc_calls(g, 'm.f')
+	assert calls == ['C.Handle:undeclared', 'C.close:undeclared'], calls.str()
+}
+
+fn test_a_call_of_a_name_in_a_folder_named_c_is_no_c_binding() {
+	// A const in a top-level folder `C` has the id `C.max`, as a C binding would, but it
+	// is no function or C type: `C.max(1)` is a call into a system header, undeclared
+	g := graph_of({
+		'C/limits.v': 'module c\n\npub const max = 3\n'
+		'm/a.v':      'module m\n\nfn f() {\n\tC.max(1)\n}\n'
+	})
+	assert g.symbols.any(it.id == 'C.max' && it.kind == .constant), g.symbols.map(it.id).str()
+	calls := grpc_calls(g, 'm.f')
+	assert calls == ['C.max:undeclared'], calls.str()
+}
+
+fn test_a_static_from_on_a_struct_is_not_the_one_v_generates_for_an_enum() {
+	// V generates `T.from(x)` only for an enum T; on a struct with no such method the
+	// call stays unresolved, not one V provides
+	g := graph_of({
+		'm/a.v': 'module m\n\nstruct Point {}\n\nfn f() {\n\t_ := Point.from(1)\n}\n'
+	})
+	calls := grpc_calls(g, 'm.f')
+	assert calls == ['Point__static__from:extracted'], calls.str()
+}
+
+fn test_a_zero_on_an_enum_some_copies_of_which_are_no_flag_is_not_generated() {
+	// `Perm.zero()` from a file that declares no `Perm` is V's own only when every
+	// `Perm` of the module is a @[flag] enum. One plain copy before a flagged one keeps
+	// it unresolved; with both flagged it is undeclared
+	mixed := graph_of({
+		'm/e_a.v': 'module m\n\nenum Perm {\n\tr\n\tw\n}\n'
+		'm/e_b.v': 'module m\n\n@[flag]\nenum Perm {\n\tr\n\tw\n}\n'
+		'm/use.v': 'module m\n\nfn f() {\n\t_ := Perm.zero()\n}\n'
+	})
+	mixed_calls := grpc_calls(mixed, 'm.f')
+	assert mixed_calls == ['Perm__static__zero:extracted'], mixed_calls.str()
+	flagged := graph_of({
+		'm/e_a.v': 'module m\n\n@[flag]\nenum Perm {\n\tr\n\tw\n}\n'
+		'm/e_b.v': 'module m\n\n@[flag]\nenum Perm {\n\tr\n\tw\n}\n'
+		'm/use.v': 'module m\n\nfn f() {\n\t_ := Perm.zero()\n}\n'
+	})
+	flagged_calls := grpc_calls(flagged, 'm.f')
+	assert flagged_calls == ['Perm__static__zero:undeclared'], flagged_calls.str()
+}
+
+fn test_a_method_named_main_does_not_make_a_directory_one_program() {
+	// Only a `fn main` makes a `module main` directory one program whose files see each
+	// other; a method named `main` does not, so b.v's `helper()` does not reach a.v's
+	g := graph_of({
+		'examples/tools/a.v': 'module main\n\nstruct App {}\n\nfn (a App) main() {}\n\nfn helper() {}\n'
+		'examples/tools/b.v': 'module main\n\nfn other() {\n\thelper()\n}\n'
+		'vlib/x/x.v':         'module x\n\npub fn helper() {}\n'
+	})
+	calls := grpc_calls(g, 'examples.tools.other')
+	assert calls == ['helper:extracted'], calls.str()
+}
+
+fn test_a_const_whose_value_names_no_module_line_leaves_its_test_built_with_the_directory() {
+	// A test that writes `module main` is built with its directory's `module main` files,
+	// so it calls common.v's `validate`; a const whose recipe happens to spell the module
+	// symbol's marker (`no_module_line()`) does not make the file one without a module line
+	g := graph_of({
+		'vlib/wasm/tests/common.v':     'module main\n\npub fn validate() {}\n'
+		'vlib/wasm/tests/arith_test.v': 'module main\n\nfn no_module_line() int {\n\treturn 1\n}\n\nconst k = no_module_line()\n\nfn test_add() {\n\tvalidate()\n}\n'
+		'vlib/x/x.v':                   'module x\n\npub fn validate() {}\n'
+	})
+	assert g.symbols.any(it.id == 'vlib.wasm.tests.k' && it.recipe.contains(module_unwritten)), g.symbols.map(it.recipe).str()
+	calls := grpc_calls(g, 'vlib.wasm.tests.test_add')
+	assert calls == ['vlib.wasm.tests.validate:inferred'], calls.str()
+}
+
+fn test_a_field_initializer_is_in_its_structs_module_beside_a_folder_of_the_structs_name() {
+	// The folder app/Config is a module whose id, `app.Config`, is the struct Config's
+	// too; the field's initializer is still in the struct's module, so `helper()` is
+	// app's, declared in another file of it
+	g := graph_of({
+		'app/a.v':        'module app\n\nstruct Config {\n\tx int = helper()\n}\n'
+		'app/b.v':        'module app\n\nfn helper() int {\n\treturn 1\n}\n'
+		'app/Config/c.v': 'module config\n\npub fn helper() int {\n\treturn 2\n}\n'
+	})
+	assert g.symbols.any(it.id == 'app.Config' && it.kind == .mod_), g.symbols.map(it.id).str()
+	calls := grpc_calls(g, 'app.Config.x')
+	assert calls == ['app.helper:inferred'], calls.str()
+}
+
+fn test_an_import_before_its_files_module_symbol_still_names_its_module() {
+	// Nothing holds a merged graph to a file's module symbol coming first among its own:
+	// with it after the imports, each import still names its module, so `yu.helper()`
+	// under `import y.util as yu` is y.util's and `w.helper()` is vlib.w's, not vlib.q.w's
+	mut g := Graph{}
+	for rel, src in {
+		'vlib/util/util.v': 'module util\n\npub fn helper() {}\n'
+		'vlib/y/util/u.v':  'module util\n\npub fn helper() {}\n'
+		'vlib/w/w.v':       'module w\n\npub fn helper() {}\n'
+		'vlib/q/w/w.v':     'module w\n\npub fn helper() {}\n'
+		'app/app.v':        'module app\n\nimport util\nimport y.util as yu\nimport w\n\nfn f() {\n\tutil.helper()\n\tyu.helper()\n\tw.helper()\n}\n'
+	} {
+		syms, edges := extract_v_text(src, rel)
+		g.symbols << syms
+		g.edges << edges
+	}
+	mods := g.symbols.filter(it.kind == .mod_ && it.file == 'app/app.v')
+	assert mods.len == 1, mods.str()
+	g.symbols = g.symbols.filter(!(it.kind == .mod_ && it.file == 'app/app.v'))
+	g.symbols << mods[0]
+	resolve_edges(mut g)
+	calls := grpc_calls(g, 'app.f')
+	assert calls == ['vlib.util.helper:extracted', 'vlib.y.util.helper:extracted',
+		'vlib.w.helper:extracted'], calls.str()
+}
+
+fn test_a_bare_call_of_a_c_types_name_is_no_conversion_to_it() {
+	// `type C.dword = u32` is reached only as `C.dword(x)`; a bare `dword(1)` is no
+	// conversion to it
+	g := graph_of({
+		'm/a.v': 'module m\n\ntype C.dword = u32\n\nfn f() {\n\t_ := dword(1)\n\t_ := C.dword(2)\n}\n'
+	})
+	calls := grpc_calls(g, 'm.f')
+	assert calls == ['dword:extracted', 'C.dword:extracted'], calls.str()
+}
+
+fn grpd_calls(g Graph, from string) []string {
+	return g.edges.filter(it.kind == .calls && it.from == from).map(it.to)
+}
+
+fn test_a_function_named_like_a_subdirectory_keeps_its_own_site() {
+	// `fn psql` in examples/database has the id of the module of examples/database/psql,
+	// a directory below it. Only declarations get a site, so the module, indexed after
+	// the function, does not take the function's place, and the function's references
+	// in a `sql` block of a file with no `module` line still resolve in its own file,
+	// where another program declares a type of the same name.
+	g := graph_of({
+		'ex/db/orm.v':    'struct Module {\n\tname string\n}\n\nfn psql() ! {\n\tsql db {\n\t\tcreate table Module\n\t}!\n}\n\nfn main() {}\n'
+		'ex/db/sqlite.v': 'fn main() {}\n'
+		'ex/db/psql/c.v': 'module main\n\nfn main() {}\n'
+		// another program's `Module`, so the name alone picks neither
+		'ex/web/app.v':   'struct Module {}\n\nfn main() {}\n'
+	})
+	refs := g.edges.filter(it.kind == .references && it.from == 'ex.db.psql')
+	assert refs.any(it.to == 'ex.db.Module' && it.provenance == .inferred), refs.str()
+	assert !refs.any(it.to == 'Module'), refs.str()
+}
+
+fn test_type_name_on_an_interface_value_is_left_undeclared() {
+	// `s.type_name()` on an interface value is V's own, written by the compiler: an
+	// interface, like a sum type, is a dynamic type, so the call is undeclared, not a
+	// plain extracted call of something named `type_name`.
+	g := graph_of({
+		'lib/m/m.v': 'module m\n\npub interface Shape {\n\tarea() int\n}\n\nfn describe(s Shape) string {\n\treturn s.type_name()\n}\n'
+	})
+	e := g.edges.filter(it.kind == .calls && it.from == 'lib.m.describe' && it.to == 'type_name')
+	assert e.len == 1, g.edges.filter(it.from == 'lib.m.describe').str()
+	assert e[0].provenance == .undeclared, e.str()
+}
+
+fn test_a_function_in_each_of_two_programs_of_a_directory_is_not_linked() {
+	// examples/multi holds two programs, each declaring `helper` in its own file. The
+	// id `ex.multi.helper` names two functions, so a call of it is left by name.
+	g := graph_of({
+		'ex/multi/a.v': 'module main\n\nfn helper() {}\n\nfn main() {\n\thelper()\n}\n'
+		'ex/multi/b.v': 'module main\n\nfn helper() {}\n\nfn main() {\n\thelper()\n}\n'
+	})
+	calls := grpd_calls(g, 'ex.multi.main')
+	assert 'ex.multi.helper' !in calls, calls.str()
+}
+
+fn test_a_function_declared_twice_in_one_internal_test_file_is_reached() {
+	// A function in each branch of a top-level `$if` of one `module q` test file is one
+	// function: one test file is one program, however many times it declares the id.
+	g := graph_of({
+		'lib/q/q.v':      'module q\n\npub fn base() {}\n'
+		'lib/q/q_test.v': 'module q\n\n\$if a ? {\n\tfn ret() int {\n\t\treturn 1\n\t}\n} \$else {\n\tfn ret() int {\n\t\treturn 2\n\t}\n}\n\nfn test_x() {\n\tret()\n}\n'
+	})
+	calls := grpd_calls(g, 'lib.q.test_x')
+	assert calls == ['lib.q.ret'], calls.str()
+}
+
+fn test_a_function_in_each_of_two_programs_of_a_directory_has_no_site() {
+	// `helper` in each of two programs of one directory shares one id, which names no
+	// one declaration, so the `string` of its parameter has no site to pick builtin's
+	// `string` by, from the two the tree declares.
+	mut files := two_strings.clone()
+	files['ex/multi/a.v'] = 'module main\n\nfn helper(s string) {}\n\nfn main() {}\n'
+	files['ex/multi/b.v'] = 'module main\n\nfn helper(s string) {}\n\nfn main() {}\n'
+	g := graph_of(files)
+	refs := refs_of(g, 'ex.multi.helper')
+	assert 'vlib.builtin.string' !in refs, refs.str()
+}
+
+fn test_a_struct_beside_an_alias_of_its_name_in_a_test_resolves_its_field_types() {
+	// `struct Twice` and `type Twice = int` in one `module main` test are two kinds of
+	// declaration under one id, which no reference resolves to, but both are in that one
+	// file, so the struct's own field type is still read from that file's site.
+	mut files := two_strings.clone()
+	files['vlib/v/tests/fns/mixed_test.v'] = 'module main\n\nstruct Twice {\n\tname string\n}\n\ntype Twice = int\n\nfn test_x() {}\n'
+	g := graph_of(files)
+	ids := g.symbols.filter(it.kind == .struct_ && it.name == 'Twice').map(it.id)
+	assert ids.len == 1, ids.str()
+	refs := refs_of(g, ids[0])
+	assert 'vlib.builtin.string' in refs, refs.str()
+}
+
+fn test_a_struct_generic_in_one_platform_file_keeps_its_type_parameters() {
+	// `Box` is declared generic in box_linux.v and plain in box_windows.v. The plain one
+	// has no type parameters, which must not replace the generic one's: `b.item` of a
+	// `Box[Foo]` is a Foo.
+	g := graph_of({
+		'lib/m/box_linux.v':   'module m\n\npub struct Box[T] {\n\titem T\n}\n'
+		'lib/m/box_windows.v': 'module m\n\npub struct Box {\n\tother int\n}\n'
+		'lib/m/use.v':         'module m\n\npub struct Foo {}\n\npub fn (f Foo) run() {}\n\npub struct Bar {}\n\npub fn (b Bar) run() {}\n\nfn use() {\n\tb := Box[Foo]{}\n\tb.item.run()\n}\n'
+	})
+	calls := grpd_calls(g, 'lib.m.use')
+	assert 'lib.m.Foo.run' in calls, calls.str()
+	assert 'lib.m.Bar.run' !in calls, calls.str()
+}
+
+fn test_a_function_generic_in_one_platform_file_keeps_its_type_parameters() {
+	// `pick[T]` in pick_linux.v and a plain `pick` in pick_windows.v share one id. The
+	// plain one has no type parameters, which must not replace the generic one's, so
+	// `pick(Foo{})` is still a Foo.
+	g := graph_of({
+		'lib/m/pick_linux.v':   'module m\n\npub fn pick[T](x T) T {\n\treturn x\n}\n'
+		'lib/m/pick_windows.v': 'module m\n\npub fn pick(x T) T {\n\treturn x\n}\n'
+		'lib/m/use.v':          'module m\n\npub struct Foo {}\n\npub fn (f Foo) run() {}\n\npub struct Bar {}\n\npub fn (b Bar) run() {}\n\nfn use() {\n\ty := pick(Foo{})\n\ty.run()\n}\n'
+	})
+	calls := grpd_calls(g, 'lib.m.use')
+	assert 'lib.m.Foo.run' in calls, calls.str()
+	assert 'lib.m.Bar.run' !in calls, calls.str()
+}
+
+fn test_a_method_generic_in_one_platform_file_keeps_its_type_parameters() {
+	// `conv[U]` in conv_linux.v and a plain `conv` in conv_windows.v share one id. The plain
+	// one has no type parameters of its own, which must not replace the generic one's, so
+	// `f.conv[Bar]()` is still a Bar.
+	g := graph_of({
+		'lib/m/conv_linux.v':   'module m\n\npub fn (f Foo) conv[U]() U {\n\treturn U{}\n}\n'
+		'lib/m/conv_windows.v': 'module m\n\npub fn (f Foo) conv() U {\n\treturn U{}\n}\n'
+		'lib/m/use.v':          'module m\n\npub struct Foo {}\n\npub fn (f Foo) run() {}\n\npub struct Bar {}\n\npub fn (b Bar) run() {}\n\nfn use() {\n\tf := Foo{}\n\tf.conv[Bar]().run()\n}\n'
+	})
+	calls := grpd_calls(g, 'lib.m.use')
+	assert 'lib.m.Bar.run' in calls, calls.str()
+	assert 'lib.m.Foo.run' !in calls, calls.str()
+}
+
+fn test_an_untyped_platform_copy_of_a_const_does_not_hide_the_typed_one() {
+	// `sep` is `Foo{}` in sep_linux.v and `unsafe { nil }`, which has no type the graph
+	// reads, in sep_windows.v. Only a const with a type is looked up, so `sep.run()`
+	// is Foo's, whichever copy comes first.
+	g := graph_of({
+		'lib/m/sep_windows.v': 'module m\n\nconst sep = unsafe { nil }\n'
+		'lib/m/sep_linux.v':   'module m\n\nconst sep = Foo{}\n'
+		'lib/m/use.v':         'module m\n\npub struct Foo {}\n\npub fn (f Foo) run() {}\n\npub struct Bar {}\n\npub fn (b Bar) run() {}\n\nfn use() {\n\tsep.run()\n}\n'
+	})
+	calls := grpd_calls(g, 'lib.m.use')
+	assert calls == ['lib.m.Foo.run'], calls.str()
+}
+
+// A function a program declares once per platform file: a call from either platform's copy of
+// a caller, and from a file every build compiles, reaches both copies
+fn test_a_call_of_a_program_function_declared_per_platform_reaches_every_copy() {
+	g := extract_graph_of({
+		'app/t_nix.c.v':     'module main\n\nfn helper() {}\n\nfn user() {\n\thelper()\n}\n'
+		'app/t_windows.c.v': 'module main\n\nfn helper() {}\n\nfn user() {\n\thelper()\n}\n'
+		'app/main.v':        'module main\n\nfn main() {\n\thelper()\n}\n'
+	})
+	copies := ['app.helper@app/t_nix.c.v', 'app.helper@app/t_windows.c.v']
+	for from in ['app.user@app/t_nix.c.v', 'app.user@app/t_windows.c.v', 'app.main'] {
+		calls := g.edges.filter(it.kind == .calls && it.from == from)
+		assert calls.map(it.to) == copies, '${from}: ${calls}'
+		assert calls.all(it.provenance == .inferred), '${from}: ${calls}'
+	}
+}
+
+// A C type several platform files declare (`type C.DWORD = u32` in builtin_windows.c.v and in
+// fasthttp_windows.c.v) is not a platform copy of a function: a conversion to it is one edge,
+// not one to each file's declaration, and it is the converting file's own declaration, the
+// nearest (the program in app/ splits the ids; base linked fasthttp's to builtin's, the first)
+fn test_a_c_type_declared_in_several_platform_files_is_one_edge_per_conversion() {
+	g := extract_graph_of({
+		'vlib/builtin/builtin_windows.c.v':   'module builtin\n\ntype C.DWORD = u32\n\nfn is_term() {\n\tmut mode := C.DWORD(0)\n\t_ = mode\n}\n'
+		'vlib/fasthttp/fasthttp_windows.c.v': 'module fasthttp\n\ntype C.DWORD = u32\n\nfn run() {\n\t_ = C.DWORD(1)\n}\n'
+		'app/main.v':                         'module main\n\ntype C.DWORD = u32\n\nfn main() {}\n'
+	})
+	assert edge_rows(g, 'vlib.builtin.is_term', .calls) == [
+		'vlib.builtin.is_term|C.DWORD@vlib/builtin/builtin_windows.c.v|calls|inferred|[6]|',
+	], edge_rows(g, 'vlib.builtin.is_term', .calls).str()
+	assert edge_rows(g, 'vlib.fasthttp.run', .calls) == [
+		'vlib.fasthttp.run|C.DWORD@vlib/fasthttp/fasthttp_windows.c.v|calls|inferred|[6]|',
+	], edge_rows(g, 'vlib.fasthttp.run', .calls).str()
+}
+
+// A function each build declares under one id (`warn` in w_d_foo.c.v and w_notd_foo.c.v), called
+// by a function each platform declares under one id: the one edge has each call site's build
+// and argument site once
+fn test_a_call_of_a_function_each_build_declares_under_one_id_counts_each_site_once() {
+	g := extract_graph_of({
+		'lib/w_d_foo.c.v':    'module lib\n\npub fn warn() {}\n'
+		'lib/w_notd_foo.c.v': 'module lib\n\npub fn warn() {}\n'
+		'lib/c_linux.c.v':    'module lib\n\nfn present() {\n\t\$if aa ? {\n\t\twarn()\n\t}\n}\n'
+		'lib/c_freebsd.c.v':  'module lib\n\nfn present() {\n\t\$if bb ? {\n\t\twarn()\n\t}\n}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.present')
+	assert calls.len == 1 && calls[0].to == 'lib.warn', calls.str()
+	assert calls[0].build == 'aa ? || bb ?', calls.str()
+	assert calls[0].lines == [5], calls.str()
+	assert calls[0].arg_sites.count('at:') == 2, calls.str()
+}
+
+// An alias three builds declare, each to another module's type: a static call through it
+// reaches each build's static, in that build
+fn test_a_static_call_through_an_alias_three_builds_declare_reaches_all_three() {
+	conn := 'pub struct Conn {}\n\npub fn Conn.new() &Conn {\n\treturn &Conn{}\n}\n'
+	g := extract_graph_of({
+		'opn/opn.v':           'module opn\n\n' + conn
+		'mbd/mbd.v':           'module mbd\n\n' + conn
+		'wol/wol.v':           'module wol\n\n' + conn
+		'ssl/ssl_d_use_opn.v': 'module ssl\n\nimport opn\n\npub type SSLConn = opn.Conn\n'
+		'ssl/ssl_d_use_wol.v': 'module ssl\n\nimport wol\n\npub type SSLConn = wol.Conn\n'
+		'ssl/ssl_d_use_mbd.v': 'module ssl\n\nimport mbd\n\npub type SSLConn = mbd.Conn\n'
+		'app/main.v':          'module main\n\nimport ssl\n\nfn both() {\n\t_ := ssl.SSLConn.new()\n}\n\nfn main() {}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'app.both')
+	// in the order of the alias declarations, which the extract reads by file name: mbd, opn, wol
+	got := calls.map('${it.to}|${it.provenance}|${it.build}')
+	assert got == ['mbd.Conn__static__new|inferred|use_mbd ?',
+		'opn.Conn__static__new|inferred|use_opn ?', 'wol.Conn__static__new|inferred|use_wol ?'], calls.str()
+}
+
+// A static call through an alias whose static two test files each declare (one id for two
+// functions, without the ids an extract gives them) is not linked to that id: it stays open
+fn test_a_static_call_through_an_alias_to_a_static_two_tests_declare_stays_open() {
+	g := graph_of({
+		'lib/s.v':      'module lib\n\npub struct Sss {}\n\npub type Aaa = Sss\n'
+		'lib/a_test.v': 'module lib\n\nfn Sss.make() {}\n\nfn test_a() {\n\tAaa.make()\n}\n'
+		'lib/b_test.v': 'module lib\n\nfn Sss.make() {}\n\nfn test_b() {}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.test_a')
+	assert calls.map('${it.to}|${it.provenance}') == ['Aaa__static__make|extracted'], calls.str()
+}
+
+// grpe_split is an alias each build declares (ssl.SSLConn: opn.Conn with -d use_opn, mbd.Conn
+// without), an alias every build shares (ssl.Plain), and callers of each
+const grpe_split = {
+	'opn/opn.v':              'module opn\n\npub struct Base {}\n\npub fn (b Base) base_m() {}\n\npub struct Conn {\n\tBase\n}\n\npub fn Conn.new() &Conn {\n\treturn &Conn{}\n}\n\npub fn (c &Conn) hi() {}\n\npub fn (c &Conn) only_m() {}\n\npub fn (c &Conn) token() int {\n\treturn 0\n}\n'
+	'mbd/mbd.v':              'module mbd\n\npub struct Base {}\n\npub fn (b Base) base_m() {}\n\npub struct Conn {\n\tBase\n}\n\npub fn Conn.new() &Conn {\n\treturn &Conn{}\n}\n\npub fn (c &Conn) hi() {}\n\npub fn (c &Conn) m() {}\n\npub struct Box {}\n\npub fn Box.new() {}\n'
+	'ssl/ssl_d_use_opn.v':    'module ssl\n\nimport opn\n\npub type SSLConn = opn.Conn\n'
+	'ssl/ssl_notd_use_opn.v': 'module ssl\n\nimport mbd\n\npub type SSLConn = mbd.Conn\n'
+	'ssl/plain.v':            'module ssl\n\nimport mbd\n\npub type Plain = mbd.Box\n'
+	'gen/model.v':            'module gen\n\npub fn token(s string) int {\n\treturn 0\n}\n'
+	'tr/tr.v':                '@[translated]\nmodule tr\n\nenum token {\n\tzero\n\tone\n}\n\nfn conv() {\n\t_ = token(1)\n}\n'
+	'zzz/z.v':                'module zzz\n\npub struct Other {}\n\npub fn (o Other) only_m() {}\n'
+	'app/main.v':             'module main\n\nimport ssl\n\nstruct Data {\n\tc ssl.SSLConn\n}\n\nfn each(d Data) {\n\t\$for f in Data.fields {\n\t\td.\$(f.name).m()\n\t}\n}\n\nfn one(c ssl.SSLConn) {\n\tc.only_m()\n}\n\nfn shared() {\n\t\$if foo ? {\n\t\tssl.Plain.new()\n\t}\n}\n\nfn main() {}\n'
+}
+
+// A static call through an alias every build shares, while another alias splits the builds:
+// one edge with its one call site, not that site once for this build and again for the other
+fn test_a_static_call_through_an_alias_every_build_shares_keeps_one_call_site() {
+	g := extract_graph_of(grpe_split)
+	calls := g.edges.filter(it.kind == .calls && it.from == 'app.shared')
+	assert calls.len == 1 && calls[0].to == 'mbd.Box__static__new', calls.str()
+	assert calls[0].provenance == .inferred && calls[0].build == 'foo ?' && calls[0].lines == [21], calls.str()
+	assert calls[0].arg_sites.count('at:') == 1, calls.str()
+}
+
+// A method only the type of another build's side of an alias has (opn.Conn.only_m, with
+// -d use_opn), whose name another type has too: the call is that build's method, in that build
+fn test_a_method_only_another_builds_type_has_is_linked_in_that_build() {
+	g := extract_graph_of(grpe_split)
+	calls := g.edges.filter(it.kind == .calls && it.from == 'app.one')
+	assert calls.map('${it.to}|${it.provenance}|${it.build}') == ['opn.Conn.only_m|inferred|use_opn ?'], calls.str()
+}
+
+// A call on any field of a type, `d.$(f.name).m()`, whose field is an alias each build declares,
+// is left to the field expansion: the other build, whose type has no `m`, doesn't link it by
+// the name first, though only mbd.Conn has a method `m`
+fn test_a_call_on_any_field_is_not_linked_through_another_builds_name_match() {
+	g := extract_graph_of(grpe_split)
+	calls := g.edges.filter(it.kind == .calls && it.from == 'app.each')
+	assert calls.map('${it.to}|${it.provenance}|${it.build}') == ['mbd.Conn.m|comptime|'], calls.str()
+}
+
+// `token(1)` in a translated module that declares `enum token` is a conversion to it, though
+// a method of another build's type is named `token` and another module has a function `token`
+fn test_a_conversion_to_a_lowercase_enum_is_not_another_builds_function() {
+	g := extract_graph_of(grpe_split)
+	calls := g.edges.filter(it.kind == .calls && it.from == 'tr.conv')
+	assert calls.map('${it.to}|${it.provenance}') == ['tr.token|inferred'], calls.str()
+}
+
+// `holder.get[other.Error]().run()` on a const: the receiver's recipe starts at the global and
+// goes on through the call, so `run` is Holder's method, not a static of builtin's `Error`, the
+// name the last step's type argument ends in
+fn test_a_method_call_on_a_globals_call_result_is_not_a_static_of_its_type_argument() {
+	g := extract_graph_of({
+		'vlib/builtin/e.v': 'module builtin\n\npub struct Error {}\n\npub fn Error.run() {}\n'
+		'lib/other/o.v':    'module other\n\npub struct Error {}\n'
+		'lib/use/u.v':      'module use\n\nimport other\n\nconst holder = Holder{}\n\nstruct Holder {}\n\nfn (h Holder) get[T]() Holder {\n\treturn h\n}\n\nfn (h Holder) run() {}\n\nfn go() {\n\tholder.get[other.Error]().run()\n}\n'
+	})
+	calls := g.edges.filter(it.kind == .calls && it.from == 'lib.use.go')
+	assert calls.map(it.to).sorted() == ['lib.use.Holder.get', 'lib.use.Holder.run'], calls.str()
+}
+
+// grpf_edges is the edges of one kind from `from`, as `to:provenance`, sorted
+fn grpf_edges(g Graph, from string, kind EdgeKind) []string {
+	return g.edges.filter(it.kind == kind && it.from == from).map('${it.to}:${it.provenance}').sorted()
+}
+
+// grpf_three_builds is an alias `pick.Conn` that three builds declare, one per type: ma's
+// (the default), mb's and mc's. `connect` is a method of all three, `m_bc` of mb and mc only.
+fn grpf_three_builds(mb_extra map[string]string) Graph {
+	mut files := {
+		'tls/ma/conn.v':              'module ma
+
+pub struct Conn {}
+
+pub fn (c &Conn) connect() {}
+'
+		'tls/mb/conn.v':              'module mb
+
+pub struct Conn {}
+
+pub fn (c &Conn) connect() {}
+
+pub fn (c &Conn) m_bc() {}
+'
+		'tls/mc/conn.v':              'module mc
+
+pub struct Conn {}
+
+pub fn (c &Conn) connect() {}
+
+pub fn (c &Conn) m_bc() {}
+'
+		'tls/pick/pick_d_use_b.v':    'module pick
+
+import tls.mb
+
+pub type Conn = mb.Conn
+'
+		'tls/pick/pick_d_use_c.v':    'module pick
+
+import tls.mc
+
+pub type Conn = mc.Conn
+'
+		'tls/pick/pick_notd_use_b.v': 'module pick
+
+import tls.ma
+
+pub type Conn = ma.Conn
+'
+		'app/app.v':                  'module app
+
+import tls.pick
+
+pub fn run(c &pick.Conn) {
+	c.connect()
+	c.m_bc()
+}
+'
+	}
+	for k, v in mb_extra {
+		files[k] = v
+	}
+	return graph_of(files)
+}
+
+// An alias three builds declare names three types, so a call through it reaches the method of
+// every build that has it: `connect` all three, each in its own build, and `m_bc`, which the
+// default build's type lacks, both of the other two.
+fn test_a_call_through_an_alias_three_builds_declare_reaches_every_builds_method() {
+	g := grpf_three_builds(map[string]string{})
+	assert grpf_edges(g, 'app.run', .calls) == ['tls.ma.Conn.connect:inferred',
+		'tls.mb.Conn.connect:inferred', 'tls.mc.Conn.connect:inferred', 'tls.mb.Conn.m_bc:inferred',
+		'tls.mc.Conn.m_bc:inferred'].sorted()
+	// in this order: the other builds' methods (mb, then mc) before the default build's, then
+	// m_bc, which only the other two have
+	in_order := g.edges.filter(it.kind == .calls && it.from == 'app.run').map(it.to)
+	assert in_order == ['tls.mb.Conn.connect', 'tls.mc.Conn.connect', 'tls.ma.Conn.connect',
+		'tls.mb.Conn.m_bc', 'tls.mc.Conn.m_bc'], in_order.str()
+	mut build_of := map[string]string{}
+	for e in g.edges {
+		if e.kind == .calls && e.from == 'app.run' {
+			build_of[e.to] = e.build
+		}
+	}
+	assert build_of['tls.mb.Conn.connect'] == 'use_b ?', build_of.str()
+	assert build_of['tls.mc.Conn.connect'] == 'use_c ?', build_of.str()
+	assert build_of['tls.mb.Conn.m_bc'] == 'use_b ?', build_of.str()
+	assert build_of['tls.mc.Conn.m_bc'] == 'use_c ?', build_of.str()
+}
+
+// A method only other builds have, where one of them is declared again by two test files of its
+// module, is no one declaration there: the call reaches the other build's method only.
+fn test_a_call_only_other_builds_answer_leaves_out_a_method_tests_redeclare() {
+	g := grpf_three_builds({
+		'tls/mb/a_test.v': 'module mb\n\nfn (c &Conn) m_bc() {}\n'
+		'tls/mb/b_test.v': 'module mb\n\nfn (c &Conn) m_bc() {}\n'
+	})
+	calls := grpf_edges(g, 'app.run', .calls).filter(it.contains('m_bc'))
+	assert calls == ['tls.mc.Conn.m_bc:inferred'], calls.str()
+}
+
+// Through an alias two builds declare, a method that two test files of a module declare again
+// is no one declaration: neither the default build's copy (`here_dup`, left unresolved) nor the
+// other build's (`connect` reaches ma's only), nor a method only the other build has
+// (`only_b_dup`) is linked.
+fn test_a_call_through_an_alias_to_a_method_tests_redeclare_is_not_linked() {
+	g := graph_of({
+		'tls/ma/conn.v':              'module ma
+
+pub struct Conn {}
+
+pub fn (c &Conn) connect() {}
+
+pub fn (c &Conn) here_dup() {}
+'
+		'tls/ma/a_test.v':            'module ma
+
+fn (c &Conn) here_dup() {}
+'
+		'tls/ma/b_test.v':            'module ma
+
+fn (c &Conn) here_dup() {}
+'
+		'tls/mb/conn.v':              'module mb
+
+pub struct Conn {}
+
+pub fn (c &Conn) connect() {}
+
+pub fn (c &Conn) here_dup() {}
+
+pub fn (c &Conn) only_b() {}
+
+pub fn (c &Conn) only_b_dup() {}
+'
+		'tls/mb/a_test.v':            'module mb
+
+fn (c &Conn) connect() {}
+
+fn (c &Conn) only_b_dup() {}
+'
+		'tls/mb/b_test.v':            'module mb
+
+fn (c &Conn) connect() {}
+
+fn (c &Conn) only_b_dup() {}
+'
+		'tls/pick/pick_d_use_b.v':    'module pick
+
+import tls.mb
+
+pub type Conn = mb.Conn
+'
+		'tls/pick/pick_notd_use_b.v': 'module pick
+
+import tls.ma
+
+pub type Conn = ma.Conn
+'
+		'app/app.v':                  'module app
+
+import tls.pick
+
+pub fn run(c &pick.Conn) {
+	c.connect()
+	c.here_dup()
+	c.only_b()
+	c.only_b_dup()
+}
+'
+	})
+	assert grpf_edges(g, 'app.run', .calls) == ['here_dup:extracted', 'only_b_dup:extracted',
+		'tls.ma.Conn.connect:inferred', 'tls.mb.Conn.only_b:extracted'], grpf_edges(g, 'app.run', .calls).str()
+}
+
+// A method call is never a conversion: `r.myb()` on a receiver of no known type stays a method
+// call, though `type myb = string` is in scope; `myb(x)` is the conversion.
+fn test_a_method_call_named_like_a_type_alias_is_not_a_conversion() {
+	g := graph_of({
+		'conv/conv.v': "module conv
+
+type myb = string
+
+pub fn use_method(r Unknown) {
+	r.myb()
+}
+
+pub fn use_bare() {
+	_ = myb('x')
+}
+"
+	})
+	assert grpf_edges(g, 'conv.use_method', .calls) == ['myb:extracted']
+	assert g.edges.filter(it.kind == .calls && it.from == 'conv.use_method').all(it.is_method)
+	assert grpf_edges(g, 'conv.use_bare', .calls) == ['conv.myb:inferred']
+}
+
+// A conversion to an alias that two test files of the module declare again names no one
+// declaration, so the call stays unresolved.
+fn test_a_conversion_to_an_alias_tests_redeclare_is_not_linked() {
+	g := graph_of({
+		'conv/dup.v':    'module conv
+
+type dupt = int
+
+pub fn use_dup() {
+	_ = dupt(1)
+}
+'
+		'conv/a_test.v': 'module conv\n\ntype dupt = int\n'
+		'conv/b_test.v': 'module conv\n\ntype dupt = int\n'
+	})
+	assert grpf_edges(g, 'conv.use_dup', .calls) == ['dupt:extracted']
+}
+
+// A conversion through a module to a type named without a capital, `gen._ty_vec(1)`, that two
+// test files of the module declare again names no one declaration: unresolved.
+fn test_a_qualified_conversion_to_a_type_tests_redeclare_is_not_linked() {
+	g := graph_of({
+		'p/gen/gen.v':    '@[generated]
+module gen
+
+pub struct _ty_vec {
+	x int
+}
+'
+		'p/gen/a_test.v': '@[generated]\nmodule gen\n\nstruct _ty_vec {\n\tx int\n}\n'
+		'p/gen/b_test.v': '@[generated]\nmodule gen\n\nstruct _ty_vec {\n\tx int\n}\n'
+		'p/main.v':       '@[generated]
+module main
+
+import gen
+
+fn remote() {
+	_ = gen._ty_vec(1)
+}
+
+fn main() {
+	remote()
+}
+'
+	})
+	assert grpf_edges(g, 'p.remote', .calls) == ['gen._ty_vec:extracted']
+}
+
+// The rules for calls V generates or the runtime makes are for calls only: a reference to a
+// type named like an enum's generated static (`Color__static__from`) or like a runtime helper
+// (`sys_write`, `bare_print`) stays as the extraction made it, not `undeclared`.
+fn test_a_reference_to_a_type_named_like_a_generated_static_or_runtime_helper_stays_extracted() {
+	g := graph_of({
+		'r/r.v': 'module r
+
+enum Color {
+	red
+}
+
+pub fn h(x sys_write) {}
+
+pub fn k(x Color__static__from) {}
+
+pub fn p(x bare_print) {}
+'
+	})
+	assert grpf_edges(g, 'r.h', .references) == ['sys_write:extracted']
+	assert grpf_edges(g, 'r.k', .references) == ['Color__static__from:extracted']
+	assert grpf_edges(g, 'r.p', .references) == ['bare_print:extracted']
+}
+
+// A module in a directory named `C` is not C's namespace: its import, `C.x`, and an unresolved
+// call into it, `x.nofn()` (`C.x.nofn`), stay extracted; a call of one of its functions links.
+fn test_a_module_under_a_directory_named_c_is_not_a_c_binding() {
+	g := graph_of({
+		'r/r.v':   'module r
+
+import C.x
+
+pub fn use() {
+	_ = x.nofn()
+	_ = x.yes()
+}
+'
+		'C/x/x.v': 'module x
+
+pub fn yes() int {
+	return 1
+}
+'
+	})
+	assert grpf_edges(g, 'r', .imports) == ['C.x:extracted']
+	assert grpf_edges(g, 'r.use', .calls) == ['C.x.nofn:extracted', 'C.x.yes:extracted']
+}
+
+// Only a bare call in a method is the receiver's method of the name: a type a method mentions,
+// `int` in `fn (a Args) int() int` or `bare_print` as a parameter's type, is the type, though
+// Args has methods of those names.
+fn test_a_type_a_method_mentions_is_not_its_receivers_method_of_the_name() {
+	g := graph_of({
+		'r/r.v': 'module r
+
+pub struct Args {}
+
+pub fn (a Args) int() int {
+	return 0
+}
+
+pub fn (a Args) other(n int) u8 {
+	return 0
+}
+
+pub fn (a Args) bare_print() {}
+
+pub fn (a Args) take(x bare_print) {}
+'
+	})
+	assert grpf_edges(g, 'r.Args.int', .references) == ['int:extracted', 'r.Args:extracted']
+	assert grpf_edges(g, 'r.Args.other', .references) == ['int:extracted', 'r.Args:extracted',
+		'u8:extracted']
+	assert grpf_edges(g, 'r.Args.take', .references) == ['bare_print:extracted', 'r.Args:extracted']
+}
+
+// A field of a generic struct whose type is another generic struct of its own type parameter,
+// `b Cup7[O]` in `Outer7[O]`, passes the parameter on: an `Outer7[Ink]` makes Cup7's E an Ink, so
+// `c.v.show()` in Cup7's method reaches Ink.show, as a `Cup7[Pen]` field reaches Pen.show.
+fn test_a_generic_struct_field_passes_its_type_parameter_on_to_the_field_type() {
+	g := graph_of({
+		'gt/gt.v': 'module gt
+
+pub struct Pen {}
+
+pub fn (p Pen) show() {}
+
+pub struct Ink {}
+
+pub fn (i Ink) show() {}
+
+pub struct Mud {}
+
+pub fn (m Mud) show() {}
+
+pub struct Cup7[E] {
+	v E
+}
+
+pub fn (c Cup7[E]) sip7() {
+	c.v.show()
+}
+
+pub struct Outer7[O] {
+	b Cup7[O]
+}
+
+pub struct Shelf {
+	o Outer7[Ink]
+}
+
+pub struct Rack {
+	p Cup7[Pen]
+}
+'
+	})
+	assert grpf_edges(g, 'gt.Cup7[E].sip7', .calls) == ['gt.Ink.show:inferred', 'gt.Pen.show:inferred']
+}
+
+// iimp_decl is a C function, and iimp_split two test files that declare it too, which split its ids
+// per file (disambiguate_ids), so no one declaration in the program is the call's by name alone
+const iimp_decl = 'fn C.zz() int\n'
+const iimp_split = {
+	't/t1_test.v': 'module t\n\n' + iimp_decl + '\nfn test_1() {}\n'
+	't/t2_test.v': 'module t\n\n' + iimp_decl + '\nfn test_2() {}\n'
+}
+
+// iimp_graph is the extracted graph of `files` beside iimp_split.
+fn iimp_graph(files map[string]string) Graph {
+	mut all := files.clone()
+	for k, v in iimp_split {
+		all[k] = v
+	}
+	return extract_graph_of(all)
+}
+
+// V compiles every module the program imports, an import of an import included, and C has
+// one namespace: a C call reaches a declaration in a module its file reaches only through b
+fn test_a_c_call_reaches_a_declaration_through_an_import_of_an_import() {
+	g := iimp_graph({
+		'd/d.c.v': 'module d\n\n' + iimp_decl
+		'a/a.v':   'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':   'module b\n\nimport c\n\npub fn g() {}\n'
+		'c/c.c.v': 'module c\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a.v') == ['a.f|C.zz@c/c.c.v|calls|inferred|[6]|'], iimp_rows(g, 'a/a.v').str()
+}
+
+// The nearest import depth that declares the name is the one: c at depth 2 before f at depth 3,
+// and f when c declares nothing
+fn test_a_c_call_through_imports_of_imports_takes_the_nearest_depth() {
+	near := iimp_graph({
+		'd/d.c.v': 'module d\n\n' + iimp_decl
+		'a/a.v':   'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':   'module b\n\nimport c\nimport e\n'
+		'c/c.c.v': 'module c\n\n' + iimp_decl
+		'e/e.v':   'module e\n\nimport f\n'
+		'f/f.c.v': 'module f\n\n' + iimp_decl
+	})
+	assert iimp_rows(near, 'a/a.v') == ['a.f|C.zz@c/c.c.v|calls|inferred|[6]|'], iimp_rows(near, 'a/a.v').str()
+	far := iimp_graph({
+		'd/d.c.v': 'module d\n\n' + iimp_decl
+		'a/a.v':   'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':   'module b\n\nimport c\nimport e\n'
+		'c/c.v':   'module c\n'
+		'e/e.v':   'module e\n\nimport f\n'
+		'f/f.c.v': 'module f\n\n' + iimp_decl
+	})
+	assert iimp_rows(far, 'a/a.v') == ['a.f|C.zz@f/f.c.v|calls|inferred|[6]|'], iimp_rows(far, 'a/a.v').str()
+}
+
+// Two modules that import each other end the walk, and a declaration in a module neither
+// reaches is none of the call's: it stays undeclared
+fn test_a_c_call_through_an_import_cycle_ends_and_stays_undeclared() {
+	g := iimp_graph({
+		'a/a.v':   'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':   'module b\n\nimport a\n'
+		'd/d.c.v': 'module d\n\n' + iimp_decl
+		'e/e.c.v': 'module e\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a.v') == ['a.f|C.zz|calls|undeclared|[6]|'], iimp_rows(g, 'a/a.v').str()
+}
+
+// builtin is in every program, and so is what it imports
+fn test_a_c_call_reaches_a_declaration_in_a_module_builtin_imports() {
+	g := iimp_graph({
+		'd/d.c.v':             'module d\n\n' + iimp_decl
+		'a/a.v':               'module a\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'builtin/builtin.v':   'module builtin\n\nimport strconv\n'
+		'strconv/strconv.c.v': 'module strconv\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a.v') == ['a.f|C.zz@strconv/strconv.c.v|calls|inferred|[4]|'], iimp_rows(g, 'a/a.v').str()
+}
+
+// An import of an import reaches the module it names, not another one whose last segment is the
+// same: `import x.json` in b is not y.json
+fn test_an_import_of_an_import_does_not_reach_a_module_of_the_same_last_name() {
+	g := iimp_graph({
+		'a/a.v':        'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':        'module b\n\nimport x.json\n'
+		'x/json/j.v':   'module json\n'
+		'y/json/j.c.v': 'module json\n\n' + iimp_decl
+		'd/d.c.v':      'module d\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a.v') == ['a.f|C.zz|calls|undeclared|[6]|'], iimp_rows(g, 'a/a.v').str()
+}
+
+// A C type is one name for the program as a C function is: a field's C type reaches the
+// declaration in a module the file reaches through an import of an import
+fn test_a_c_type_reaches_a_declaration_through_an_import_of_an_import() {
+	tdecl := 'pub struct C.Tt {}\n'
+	g := extract_graph_of({
+		'a/a.v':       'module a\n\nimport b\n\npub struct S {\n\tp &C.Tt\n}\n'
+		'b/b.v':       'module b\n\nimport c\n'
+		'c/c.c.v':     'module c\n\n' + tdecl
+		'd/d.c.v':     'module d\n\n' + tdecl
+		't/t1_test.v': 'module t\n\n' + tdecl + '\nfn test_1() {}\n'
+		't/t2_test.v': 'module t\n\n' + tdecl + '\nfn test_2() {}\n'
+	})
+	// (a C struct's id is its module's: `c.C.Tt`)
+	refs := edge_rows(g, 'a.S', .references)
+	assert refs == ['a.S|c.C.Tt|references|inferred|[]|'], refs.str()
+}
+
+// A program of a `module main` folder of several programs reaches through its own imports'
+// imports, and another program's are none of its
+fn test_a_c_call_in_one_of_several_programs_reaches_through_its_own_imports_of_imports() {
+	g := iimp_graph({
+		'd/d.c.v': 'module d\n\n' + iimp_decl
+		'p/p1.v':  'module main\n\nimport b\n\nfn main() {\n\tC.zz()\n}\n'
+		'p/p2.v':  'module main\n\nimport e\n\nfn main() {\n\tC.zz()\n}\n'
+		'b/b.v':   'module b\n\nimport c\n'
+		'c/c.c.v': 'module c\n\n' + iimp_decl
+		'e/e.v':   'module e\n'
+	})
+	assert iimp_rows(g, 'p/p1.v') == ['p.main@p/p1.v|C.zz@c/c.c.v|calls|inferred|[6]|'], iimp_rows(g, 'p/p1.v').str()
+	assert iimp_rows(g, 'p/p2.v') == ['p.main@p/p2.v|C.zz|calls|undeclared|[6]|'], iimp_rows(g, 'p/p2.v').str()
+}
+
+// A test file's own import is followed too, though no other file of its module writes it
+fn test_a_c_call_in_a_test_reaches_through_an_import_only_the_test_writes() {
+	g := iimp_graph({
+		'd/d.c.v':    'module d\n\n' + iimp_decl
+		'a/a.v':      'module a\n\npub fn f() {}\n'
+		'a/a_test.v': 'module a\n\nimport b\n\nfn test_x() {\n\tC.zz()\n}\n'
+		'b/b.v':      'module b\n\nimport c\n'
+		'c/c.c.v':    'module c\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a_test.v') == ['a.test_x|C.zz@c/c.c.v|calls|inferred|[6]|'], iimp_rows(g, 'a/a_test.v').str()
+}
+
+// edge_row is every field of `e` that graph.json holds, on one line: from, to, kind,
+// provenance, lines and build. A whole-edge check compares these rows, so a field a change
+// drops or alters fails it, not only a wrong target or provenance.
+fn edge_row(e Edge) string {
+	return '${e.from}|${e.to}|${e.kind}|${e.provenance}|${e.lines}|${e.build}'
+}
+
+// iimp_rows is the calls to `C.zz` from the declarations of `file`, as sorted edge_rows.
+fn iimp_rows(g Graph, file string) []string {
+	mut rows := g.edges.filter(it.kind == .calls && it.file == file && it.to.starts_with('C.zz')).map(edge_row(it))
+	rows.sort()
+	return rows
+}
+
+// Every import a file writes is a path the walk goes on from, not only its last: c, written
+// before e, leads to f
+fn test_a_c_call_reaches_through_the_imports_of_a_modules_first_import() {
+	g := iimp_graph({
+		'd/d.c.v': 'module d\n\n' + iimp_decl
+		'a/a.v':   'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':   'module b\n\nimport c\nimport e\n'
+		'c/c.v':   'module c\n\nimport f\n'
+		'e/e.v':   'module e\n'
+		'f/f.c.v': 'module f\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a.v') == ['a.f|C.zz@f/f.c.v|calls|inferred|[6]|'], iimp_rows(g, 'a/a.v').str()
+}
+
+// Two declarations at the nearest depth are both the call's, inferred: c and e are both
+// imports of b
+fn test_a_c_call_reaches_both_declarations_at_the_nearest_depth() {
+	g := iimp_graph({
+		'a/a.v':   'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':   'module b\n\nimport c\nimport e\n'
+		'c/c.c.v': 'module c\n\n' + iimp_decl
+		'e/e.c.v': 'module e\n\n' + iimp_decl
+		'd/d.c.v': 'module d\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a.v') == ['a.f|C.zz@c/c.c.v|calls|inferred|[6]|',
+		'a.f|C.zz@e/e.c.v|calls|inferred|[6]|'], iimp_rows(g, 'a/a.v').str()
+}
+
+// The walk goes on from the module an import names, not from every module of its last name:
+// `import x.json` leads nowhere, though y.json, which the program never imports, imports e
+fn test_an_import_of_an_import_walks_on_from_its_own_module_only() {
+	g := iimp_graph({
+		'a/a.v':      'module a\n\nimport b\n\npub fn f() int {\n\treturn C.zz()\n}\n'
+		'b/b.v':      'module b\n\nimport x.json\n'
+		'x/json/j.v': 'module json\n'
+		'y/json/j.v': 'module json\n\nimport e\n'
+		'e/e.c.v':    'module e\n\n' + iimp_decl
+		'd/d.c.v':    'module d\n\n' + iimp_decl
+	})
+	assert iimp_rows(g, 'a/a.v') == ['a.f|C.zz|calls|undeclared|[6]|'], iimp_rows(g, 'a/a.v').str()
+}
+
+// edge_rows is the edges of `kind` from `from`, as sorted edge_rows.
+fn edge_rows(g Graph, from string, kind EdgeKind) []string {
+	mut rows := g.edges.filter(it.from == from && it.kind == kind).map(edge_row(it))
+	rows.sort()
+	return rows
+}
+
+// A call to a function with a copy per platform reaches each copy with the call's lines and
+// the build its `$if` sets
+fn test_a_call_to_each_platform_copy_keeps_its_lines_and_build() {
+	g := extract_graph_of({
+		'p/p.v':           'module main\n\nfn main() {\n\t\$if windows {\n\t\tg()\n\t}\n}\n'
+		'p/g_nix.c.v':     'module main\n\nfn g() {}\n'
+		'p/g_windows.c.v': 'module main\n\nfn g() {}\n'
+	})
+	rows := edge_rows(g, 'p.main', .calls)
+	assert rows == ['p.main|p.g@p/g_nix.c.v|calls|inferred|[5]|windows',
+		'p.main|p.g@p/g_windows.c.v|calls|inferred|[5]|windows'], rows.str()
+}
+
+// A conversion to an alias of the module keeps the call's lines and build
+fn test_a_conversion_keeps_its_lines_and_build() {
+	g := extract_graph_of({
+		'm/m.v': 'module m\n\ntype uintptr_t = usize\n\nfn f(x int) {\n\t\$if linux {\n\t\t_ := uintptr_t(x)\n\t}\n}\n'
+	})
+	rows := edge_rows(g, 'm.f', .calls)
+	assert rows == ['m.f|m.uintptr_t|calls|inferred|[7]|linux'], rows.str()
+}
+
+// A conversion through a module to a type named without a capital keeps the call's lines and build
+fn test_a_qualified_conversion_keeps_its_lines_and_build() {
+	g := extract_graph_of({
+		'z/z.v': 'module z\n\npub type zv = int\n'
+		'm/m.v': 'module m\n\nimport z\n\nfn f(x int) {\n\t\$if linux {\n\t\t_ := z.zv(x)\n\t}\n}\n'
+	})
+	rows := edge_rows(g, 'm.f', .calls)
+	assert rows == ['m.f|z.zv|calls|inferred|[7]|linux'], rows.str()
+}
+
+// A method call on an inferred receiver keeps the call's lines and build
+fn test_a_call_on_an_inferred_receiver_keeps_its_lines_and_build() {
+	g := extract_graph_of({
+		'm/m.v': 'module m\n\nstruct Sss {}\n\nfn (s Sss) go() {}\n\nfn mk() Sss {\n\treturn Sss{}\n}\n\nfn f() {\n\t\$if linux {\n\t\tmk().go()\n\t}\n}\n\nstruct Zzz {}\n\nfn (z Zzz) go() {}\n'
+	})
+	rows := edge_rows(g, 'm.f', .calls)
+	assert rows == ['m.f|m.Sss.go|calls|inferred|[13]|linux', 'm.f|m.mk|calls|extracted|[13]|linux'], rows.str()
+}
+
+// A static call on a type parameter reaches each instance's static with the call's lines and build
+fn test_a_static_call_on_a_type_parameter_keeps_its_lines_and_build() {
+	g := extract_graph_of({
+		'm/m.v': 'module m\n\nstruct Aaa {}\n\nfn Aaa.parse() Aaa {\n\treturn Aaa{}\n}\n\nfn p[T]() {\n\t\$if linux {\n\t\t_ := T.parse()\n\t}\n}\n\nfn f() {\n\tp[Aaa]()\n}\n'
+	})
+	rows := edge_rows(g, 'm.p', .calls)
+	assert rows == ['m.p|m.Aaa__static__parse|calls|inferred|[11]|linux'], rows.str()
+}
+
+// A method call on a type parameter reaches each instance's method with the call's lines and build
+fn test_a_method_call_on_a_type_parameter_keeps_its_lines_and_build() {
+	g := extract_graph_of({
+		'm/m.v': 'module m\n\nstruct Aaa {}\n\nfn (a Aaa) go() {}\n\nfn p[T](x T) {\n\t\$if linux {\n\t\tx.go()\n\t}\n}\n\nfn f() {\n\tp(Aaa{})\n}\n\nstruct Zzz {}\n\nfn (z Zzz) go() {}\n'
+	})
+	rows := edge_rows(g, 'm.p', .calls)
+	assert rows == ['m.p|m.Aaa.go|calls|inferred|[9]|linux'], rows.str()
+}
+
+// A call on what a type parameter's method returns keeps the call's lines and build
+fn test_a_call_on_a_type_parameters_method_result_keeps_its_lines_and_build() {
+	g := extract_graph_of({
+		'm/m.v': 'module m\n\nstruct Bbb {}\n\nfn (b Bbb) go() {}\n\nstruct Aaa {}\n\nfn (a Aaa) tag() Bbb {\n\treturn Bbb{}\n}\n\nfn p[T](x T) {\n\t\$if linux {\n\t\tx.tag().go()\n\t}\n}\n\nfn f() {\n\tp(Aaa{})\n}\n\nstruct Zzz {}\n\nfn (z Zzz) go() {}\n\nfn (z Zzz) tag() Bbb {\n\treturn Bbb{}\n}\n'
+	})
+	rows := edge_rows(g, 'm.p', .calls)
+	assert rows == ['m.p|m.Aaa.tag|calls|inferred|[15]|linux', 'm.p|m.Bbb.go|calls|inferred|[15]|linux'], rows.str()
+}
+
+// A JS type of the same name is no candidate for a V field's type: the reference stays extracted
+fn test_a_js_type_of_the_same_name_leaves_a_v_type_reference_extracted() {
+	g := extract_graph_of({
+		'x/x.v':      'module x\n\npub struct DocumentType {}\n\npub struct P {\n\td DocumentType\n}\n'
+		'd/dom.js.v': 'module d\n\npub struct JS.DocumentType {}\n'
+	})
+	rows := edge_rows(g, 'x.P', .references)
+	assert rows == ['x.P|x.DocumentType|references|extracted|[]|'], rows.str()
+}
+
+// A C type of the caller's module, declared in another of its files, is the conversion's, though
+// test files declare it too
+fn test_a_c_conversion_takes_its_modules_declaration_from_another_file() {
+	g := iimp_graph({
+		'v/v.c.v':     'module v\n\npub type C.zz = u32\n'
+		'w/types.c.v': 'module w\n\npub type C.zz = u32\n'
+		'w/w.v':       'module w\n\nfn f() {\n\t_ := C.zz(1)\n}\n'
+	})
+	rows := edge_rows(g, 'w.f', .calls)
+	assert rows == ['w.f|C.zz@w/types.c.v|calls|inferred|[4]|'], rows.str()
+}
+
+// A C type a test file declares is that test's: the module's own files convert to the module's
+// declaration, and the test converts to its own (the alias's file is what tells them apart)
+fn test_a_c_conversion_skips_a_declaration_in_a_test_file_it_is_not_in() {
+	g := iimp_graph({
+		'm/m.c.v':    'module m\n\npub type C.zz = u32\n'
+		'm/m_test.v': 'module m\n\ntype C.zz = u32\n\nfn test_x() {\n\t_ := C.zz(2)\n}\n'
+		'm/m.v':      'module m\n\nfn f() {\n\t_ := C.zz(1)\n}\n'
+	})
+	rows := edge_rows(g, 'm.f', .calls)
+	assert rows == ['m.f|C.zz@m/m.c.v|calls|extracted|[4]|'], rows.str()
+	trows := edge_rows(g, 'm.test_x', .calls)
+	assert trows == ['m.test_x|C.zz@m/m_test.v|calls|inferred|[6]|'], trows.str()
+}
+
+// A method only another build's side of an alias has keeps the call's lines with that build
+fn test_a_method_of_another_builds_alias_side_keeps_its_lines_and_build() {
+	g := extract_graph_of(grpe_split)
+	rows := edge_rows(g, 'app.one', .calls)
+	assert rows == ['app.one|opn.Conn.only_m|calls|inferred|[16]|use_opn ?'], rows.str()
+}
+
+// An embed named through its module, `lib.Context`, is that module's type, not the type of the
+// name a `module main` test file in its folder declares (vlib/veb/generic_controller_slice_test.v
+// beside veb.Context): a method of it is reached through the embed, though both modules the
+// caller imports have one of the name
+fn test_an_embed_named_through_its_module_is_not_its_test_files_type() {
+	g := extract_graph_of({
+		'lib/lib.v':      'module lib\n\npub struct Context {}\n\npub fn (c Context) text() {}\n'
+		'lib/lib_test.v': 'module main\n\nstruct Context {}\n\nfn test_x() {}\n'
+		'z/z.v':          'module z\n\npub struct Zzz {}\n\npub fn (z Zzz) text() {}\n'
+		'app/main.v':     'module main\n\nimport lib\nimport z\n\nstruct App {\n\tlib.Context\n}\n\nfn (a App) go() {\n\ta.text()\n}\n\nfn main() {\n\t_ = z.Zzz{}\n}\n'
+	})
+	rows := edge_rows(g, 'app.App.go', .calls)
+	assert rows == ['app.App.go|lib.Context.text|calls|inferred|[11]|'], rows.str()
 }
