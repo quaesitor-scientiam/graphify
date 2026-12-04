@@ -1277,6 +1277,9 @@ fn resolve_edges(mut g Graph) {
 	// sees no function for (see own_fn_value)
 	mut fn_values := map[string][]CallCand{}
 	mut by_type_name := map[string][]TypeCand{}
+	// c_callees holds what a `C.name(...)` call can reach, a C function or a C type alias, by
+	// name, as declarations of a host name (host_type_ref picks the nearest)
+	mut c_callees := map[string][]TypeCand{}
 	// the folders of the copies of V the tree holds, when several (copy_roots)
 	roots := copy_roots(g.symbols.map(it.file))
 	// type aliases by name, for a bare call of one (see alias_conversion)
@@ -1286,7 +1289,8 @@ fn resolve_edges(mut g Graph) {
 	mut enum_names := map[string]bool{}
 	// enum_mods holds the modules that declare an enum of each name
 	mut enum_mods := map[string][]string{}
-	// flag_here says whether an enum is a @[flag] one, in its own file; flag_in_mod says
+	// flag_here says whether an enum is a @[flag] one, in its own file: any of its declarations
+	// there, as a call in that file compiles only in a build that has the flag; flag_in_mod says
 	// whether every enum of that name in a module is (see is_flag_enum)
 	mut flag_here := map[string]bool{}
 	mut flag_in_mod := map[string]bool{}
@@ -1307,7 +1311,8 @@ fn resolve_edges(mut g Graph) {
 		if s.kind == .enum_ {
 			enum_names[s.parent + '\x00' + s.name] = true
 			flagged := s.signature.starts_with('@[flag]')
-			flag_here[s.parent + '\x00' + s.name + '\x00' + s.file] = flagged
+			here_key := s.parent + '\x00' + s.name + '\x00' + s.file
+			flag_here[here_key] = (flag_here[here_key] or { false }) || flagged
 			flag_in_mod[s.parent + '\x00' + s.name] = (flag_in_mod[s.parent + '\x00' + s.name] or { true }) && flagged
 		}
 		if s.kind in [SymbolKind.struct_, .interface_] {
@@ -1384,6 +1389,14 @@ fn resolve_edges(mut g Graph) {
 				mod:       s.parent // fn/method symbols hang off their module
 				file:      s.file
 			}
+			if s.id.starts_with('C.') {
+				c_callees[s.name] << TypeCand{
+					id:   s.id
+					mod:  s.parent
+					file: s.file
+					copy: copy_of(s.file, roots)
+				}
+			}
 		}
 		// a constant of a literal's type (`const sys_write = 1`, recipe `t:int`) is no
 		// function, so a call of its name is some other function's, unless that type
@@ -1412,6 +1425,12 @@ fn resolve_edges(mut g Graph) {
 				id:   s.id
 				mod:  s.parent
 				file: s.file
+			}
+			c_callees[s.name] << TypeCand{
+				id:   s.id
+				mod:  s.parent
+				file: s.file
+				copy: copy_of(s.file, roots)
 			}
 		}
 		if s.kind == .type_alias && !s.id.starts_with('C.') {
@@ -1700,7 +1719,10 @@ fn resolve_edges(mut g Graph) {
 			}
 		}
 	}
-	mut resolved := []Edge{cap: g.edges.len}
+	// what each import path's modules import, for a C or JS name reached through an import of
+	// an import (host_type_ref)
+	import_next := import_next_of(imports_of, mod_imports)
+	mut resolved := EdgeChunks{}
 	// variants_of maps each platform copy of a function or method to all of its
 	// copies: the same id before the `@file`, in the same module.
 	mut copies := map[string][]string{}
@@ -1744,12 +1766,47 @@ fn resolve_edges(mut g Graph) {
 				// a call of a function value, found at extraction
 				key := '${e.from}\x00${e.to}'
 				if at := seen_call[key] {
-					add_lines(mut resolved, at, e)
+					resolved.add_lines(at, e)
 				} else {
 					seen_call[key] = resolved.len
-					resolved << e
+					resolved.push(e)
 				}
 				continue
+			}
+			// a call of a C function, or a conversion to a C type alias: C has one namespace, so
+			// its nearest declarations are the ones, as a C type's are (host_type_ref), and the
+			// call reaches each of them. When the program reaches none, the name's one id in the
+			// program is the call's (extracted; declarations of ordinary modules share one); with
+			// several ids (a test file or a program splits them, disambiguate_ids), or none, the
+			// call is undeclared
+			if !e.is_method && e.to.starts_with('C.') && e.to.all_after('C.') in c_callees {
+				if r := host_type_ref(e, c_callees, site_of, imports_of, mod_imports, import_next) {
+					// a `C.` id is never unaddressable (C has one namespace, see above), so each
+					// one found is a target; none declared: undeclared
+					ids := r.ids
+					targets := if ids.len > 0 { ids } else { [e.to] }
+					provenance := if ids.len > 0 && r.inferred {
+						EdgeProvenance.inferred
+					} else if ids.len > 0 {
+						EdgeProvenance.extracted
+					} else {
+						EdgeProvenance.undeclared
+					}
+					for id in targets {
+						key := '${e.from}\x00${id}'
+						if at := seen_call[key] {
+							resolved.add_lines(at, e)
+							continue
+						}
+						seen_call[key] = resolved.len
+						resolved.push(Edge{
+							...e
+							to:         id
+							provenance: provenance
+						})
+					}
+					continue
+				}
 			}
 			// a static call through an alias is the type's, before a type of the alias's name in a
 			// module the caller can't see, as the call's value reads it (call_result). An alias each
@@ -1776,10 +1833,10 @@ fn resolve_edges(mut g Graph) {
 						build:      if split { world_build(target_build, e, id) } else { e.build }
 					}
 					if at := seen_call[key] {
-						add_lines(mut resolved, at, se)
+						resolved.add_lines(at, se)
 					} else {
 						seen_call[key] = resolved.len
-						resolved << se
+						resolved.push(se)
 					}
 				}
 				continue
@@ -1817,13 +1874,13 @@ fn resolve_edges(mut g Graph) {
 				if res.undeclared {
 					key := '${e.from}\x00${e.to}'
 					if at := seen_call[key] {
-						add_lines(mut resolved, at, e)
+						resolved.add_lines(at, e)
 					} else {
 						seen_call[key] = resolved.len
-						resolved << Edge{
+						resolved.push(Edge{
 							...e
 							provenance: .undeclared
-						}
+						})
 					}
 					continue
 				}
@@ -1849,17 +1906,17 @@ fn resolve_edges(mut g Graph) {
 					for id in variants_of[res.id] or { [res.id] } {
 						key := '${e.from}\x00${id}'
 						if at := seen_call[key] {
-							add_lines(mut resolved, at, he)
-							if !res.inferred && resolved[at].provenance == .inferred {
-								resolved[at] = Edge{
-									...resolved[at]
+							resolved.add_lines(at, he)
+							if !res.inferred && resolved.at(at).provenance == .inferred {
+								resolved.set(at, Edge{
+									...resolved.at(at)
 									provenance: .extracted
-								}
+								})
 							}
 							continue
 						}
 						seen_call[key] = resolved.len
-						resolved << Edge{
+						resolved.push(Edge{
 							from:       e.from
 							to:         id
 							kind:       .calls
@@ -1869,7 +1926,7 @@ fn resolve_edges(mut g Graph) {
 							arg_sites:  e.arg_sites
 							lines:      e.lines
 							build:      he.build
-						}
+						})
 					}
 					continue
 				}
@@ -1878,10 +1935,10 @@ fn resolve_edges(mut g Graph) {
 				for v in variants {
 					key := '${e.from}\x00${v.id}'
 					if at := seen_call[key] {
-						add_lines(mut resolved, at, e)
+						resolved.add_lines(at, e)
 					} else {
 						seen_call[key] = resolved.len
-						resolved << Edge{
+						resolved.push(Edge{
 							from:       e.from
 							to:         v.id
 							kind:       .calls
@@ -1891,7 +1948,7 @@ fn resolve_edges(mut g Graph) {
 							arg_sites:  e.arg_sites
 							lines:      e.lines
 							build:      e.build
-						}
+						})
 					}
 				}
 				continue
@@ -1908,11 +1965,11 @@ fn resolve_edges(mut g Graph) {
 					for id in ids {
 						key := '${e.from}\x00${id}'
 						if at := seen_call[key] {
-							add_lines(mut resolved, at, e)
+							resolved.add_lines(at, e)
 							continue
 						}
 						seen_call[key] = resolved.len
-						resolved << Edge{...e, to: id, provenance: .inferred}
+						resolved.push(Edge{...e, to: id, provenance: .inferred})
 					}
 					continue
 				}
@@ -1921,19 +1978,19 @@ fn resolve_edges(mut g Graph) {
 		if e.kind == .embeds || e.kind == .references {
 			// a C or JS type: an edge to each of its nearest declarations, or, with
 			// none, one that keeps its name, in a system header or the JS host
-			if r := host_type_ref(e, by_type_name, site_of, imports_of, mod_imports) {
+			if r := host_type_ref(e, by_type_name, site_of, imports_of, mod_imports, import_next) {
 				ids := r.ids.filter(!unaddressable[it])
 				if ids.len == 0 && r.ids.len > 0 {
 					// declared, but by no one addressable declaration: unresolved
-					resolved << e
+					resolved.push(e)
 					continue
 				}
 				if ids.len == 0 {
-					resolved << Edge{...e, provenance: .undeclared}
+					resolved.push(Edge{...e, provenance: .undeclared})
 					continue
 				}
 				for id in ids {
-					resolved << Edge{
+					resolved.push(Edge{
 						from:       e.from
 						to:         id
 						kind:       e.kind
@@ -1941,7 +1998,7 @@ fn resolve_edges(mut g Graph) {
 						file:       e.file
 						arg_sites:  e.arg_sites
 						lines:      e.lines
-					}
+					})
 				}
 				continue
 			}
@@ -1950,7 +2007,7 @@ fn resolve_edges(mut g Graph) {
 			// referenced by an unrelated one.
 			if res := resolve_type_ref(e, by_type_name, site_of, imports_of) {
 				if !unaddressable[res.id] {
-					resolved << Edge{
+					resolved.push(Edge{
 						from:       e.from
 						to:         res.id
 						kind:       e.kind
@@ -1958,7 +2015,7 @@ fn resolve_edges(mut g Graph) {
 						file:       e.file
 						arg_sites:  e.arg_sites
 						lines:      e.lines
-					}
+					})
 					continue
 				}
 			}
@@ -1971,7 +2028,7 @@ fn resolve_edges(mut g Graph) {
 				key += '\x00' + e.recv_recipe
 			}
 			if at := seen_call[key] {
-				add_lines(mut resolved, at, e)
+				resolved.add_lines(at, e)
 				continue
 			}
 			seen_call[key] = resolved.len
@@ -1982,14 +2039,14 @@ fn resolve_edges(mut g Graph) {
 		if e.kind == .calls && !e.is_method && !e.to.contains('.') {
 			if id := inf.type_conversion(e) {
 				if !unaddressable[id] {
-					resolved << Edge{
+					resolved.push(Edge{
 						from:       e.from
 						to:         id
 						kind:       .calls
 						provenance: .inferred
 						lines:      e.lines
 						build:      e.build
-					}
+					})
 					continue
 				}
 			}
@@ -1999,7 +2056,7 @@ fn resolve_edges(mut g Graph) {
 		if e.kind == .calls && !e.is_method && e.to.contains('.') {
 			if conv := inf.qualified_conversion(e) {
 				if !unaddressable[conv.id] {
-					resolved << Edge{
+					resolved.push(Edge{
 						from:       e.from
 						to:         conv.id
 						kind:       .calls
@@ -2007,7 +2064,7 @@ fn resolve_edges(mut g Graph) {
 						file:       e.file
 						lines:      e.lines
 						build:      e.build
-					}
+					})
 					continue
 				}
 			}
@@ -2027,7 +2084,7 @@ fn resolve_edges(mut g Graph) {
 				// a static method's id is `<mod>.<T>__static__<name>`
 				if mod != '' && '${mod}.${typ}__static__${method}' !in sym_ids
 					&& (method != 'zero' || (flag_here[mod + '\x00' + typ + '\x00' + site.file] or { flag_in_mod[mod + '\x00' + typ] or { false } })) {
-					resolved << Edge{...e, provenance: .undeclared}
+					resolved.push(Edge{...e, provenance: .undeclared})
 					continue
 				}
 			}
@@ -2036,25 +2093,25 @@ fn resolve_edges(mut g Graph) {
 		// default build doesn't compile, and the arena hooks it calls through: a call of
 		// one that no program declaration resolves is into the runtime, not the program
 		if e.kind == .calls && e.to in runtime_helpers {
-			resolved << Edge{...e, provenance: .undeclared}
+			resolved.push(Edge{...e, provenance: .undeclared})
 			continue
 		}
 		// a call of a C function the program binds nowhere (`C.close`, `C.memcpy`) is one a
 		// system header declares, the same as a runtime helper; a binding that exists but
 		// does not resolve (two copies that differ) is still unresolved
 		if e.kind == .calls && e.to.starts_with('C.') && e.to.count('.') == 1 && e.to !in c_declared {
-			resolved << Edge{...e, provenance: .undeclared}
+			resolved.push(Edge{...e, provenance: .undeclared})
 			continue
 		}
 		// a bare call in a method that no function of the module has is the receiver's
 		// method of that name, which V calls without the receiver (`describe(b.value)`)
 		if e.kind == .calls && !e.is_method && !e.to.contains('.') {
 			if id := implicit_receiver_call(e, by_name) {
-				resolved << Edge{...e, to: id, is_method: true, provenance: .inferred}
+				resolved.push(Edge{...e, to: id, is_method: true, provenance: .inferred})
 				continue
 			}
 		}
-		resolved << e
+		resolved.push(e)
 	}
 	// a method call on a type parameter is linked to the methods of the types its
 	// generic function, or its generic struct, is instantiated with (generics.v); only
@@ -2071,7 +2128,9 @@ fn resolve_edges(mut g Graph) {
 			generic_fields << s
 		}
 	}
-	g.edges = expand_type_param_calls(resolved, g.edges, generic_fields, mut inf, generic_funcs,
+	// the parsed edges, read last by collect_owner_instances inside, are then replaced by the
+	// expanded ones in their buffer, so that the graph's edges are not two giant blocks at once
+	expand_type_param_calls(resolved, mut g.edges, generic_fields, mut inf, generic_funcs,
 		unaddressable, variants_of)
 }
 
@@ -2179,14 +2238,14 @@ fn (mut b BuildWorlds) infer_call(e Edge, here ?CallResolution) []CallResolution
 
 // add_resolved_call links the call `e` to `r`, or adds its lines to the edge that
 // already does.
-fn add_resolved_call(mut resolved []Edge, mut seen_call map[string]int, e Edge, r CallResolution) {
+fn add_resolved_call(mut resolved EdgeChunks, mut seen_call map[string]int, e Edge, r CallResolution) {
 	key := '${e.from}\x00${r.id}'
 	if at := seen_call[key] {
-		add_lines(mut resolved, at, e)
+		resolved.add_lines(at, e)
 		return
 	}
 	seen_call[key] = resolved.len
-	resolved << Edge{
+	resolved.push(Edge{
 		from:       e.from
 		to:         r.id
 		kind:       .calls
@@ -2196,7 +2255,7 @@ fn add_resolved_call(mut resolved []Edge, mut seen_call map[string]int, e Edge, 
 		arg_sites:  e.arg_sites
 		lines:      e.lines
 		build:      e.build
-	}
+	})
 }
 
 // implicit_receiver_call is the id of the method, of the struct the calling method
@@ -2633,15 +2692,17 @@ fn resolve_qualified_callee(e Edge, by_name map[string][]CallCand, site_of map[s
 	}
 }
 
-// c_binding_callee resolves a call of a C binding, `C.name(...)`, to the function of
-// that name in the C namespace. A binding that more than one file declares is one
-// function when the copies share a base id; the call reaches each through variants_of.
+// c_binding_callee resolves a call of a C binding, `C.name(...)`, or a conversion to a C type
+// alias, to the one id every declaration of the name shares; with several ids or none it is
+// none. Its callers are inference's (through resolve_qualified_callee), which wants one sure
+// function: resolve_edges links a C call in its own C step first (host_type_ref).
 fn c_binding_callee(e Edge, by_name map[string][]CallCand) ?CallResolution {
 	cands := by_name[e.to] or { return none }
-	// every candidate is a declaration of the same C name, so they share one id, which
-	// names the function
+	// declarations of one C name share an id unless a program or test file among them split it
+	// per file (disambiguate_ids); then which one a call reaches is resolve_edges' pick (see its
+	// C step), and none of them is the call's here
 	return CallResolution{
-		id:       cands[0].id
+		id:       only_id(cands) or { return none }
 		inferred: false
 	}
 }
@@ -2675,7 +2736,7 @@ fn resolve_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[stri
 		return none
 	}
 	// (seen through the file's own imports alone: inference wants the one sure type)
-	if r := host_type_ref(e, by_type_name, site_of, imports_of, map[string][]string{}) {
+	if r := host_type_ref(e, by_type_name, site_of, imports_of, map[string][]string{}, map[string][]string{}) {
 		// one declaration is the type; several tied ones, or none, are no one pick
 		if r.ids.len != 1 {
 			return none
@@ -2792,12 +2853,14 @@ struct HostTypeRef {
 // not the file's; a file of a `module main` directory sees through its own alone, and
 // no other file of the directory is its module, unless the directory is one program
 // (one `fn main`, or none, as `v test` builds it). A V type of the same name is none of them,
-// `EveryFn` for `JS.EveryFn` included. Past those, the one declaration in the
-// program is it; with none, or several none of which the referencing code can see
+// `EveryFn` for `JS.EveryFn` included. Past those come the modules the program reaches
+// through imports of those imports and of builtin's, nearest depth first (import_layers,
+// over `import_next`). Past those, the one declaration in the
+// program is it; with none, or several none of which the program reaches
 // (`C.XEvent` declared by modules x.x11 does not import), it is undeclared: `ids`
 // is empty, and the type is in a system header or the JS host, as an unbound C
 // function is. Several ids, or a pick among copies of the name, are inferred.
-fn host_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[string]DeclSite, imports_of map[string][]string, mod_imports map[string][]string) ?HostTypeRef {
+fn host_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[string]DeclSite, imports_of map[string][]string, mod_imports map[string][]string, import_next map[string][]string) ?HostTypeRef {
 	host := e.to.all_before('.')
 	if host !in ['C', 'JS'] || e.to.count('.') != 1 {
 		return none
@@ -2806,8 +2869,11 @@ fn host_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[string]
 	site := caller_site(e, site_of) or { DeclSite{
 		file: e.file
 	} }
-	// a declaration in another copy of V in the tree is none of them (in_copy_of)
-	hosts := named.filter(it.declares_host(host) && it.in_copy_of(site))
+	// a declaration in another copy of V in the tree is none of them (in_copy_of), nor is one in a
+	// test file the caller is not in: each test is a program of its own, built with the module's
+	// other files
+	hosts := named.filter(it.declares_host(host) && it.in_copy_of(site)
+		&& (!is_test_file(it.file) || it.file == site.file))
 	mut imports := imports_of[site.file] or { []string{} }
 	// a `module main` directory of separate programs is no module its files share;
 	// one with no `fn main` is, as `v test` builds it together (type_in_scope)
@@ -2827,9 +2893,86 @@ fn host_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[string]
 			}
 		}
 	}
+	// V builds every module the program imports, through an import of an import too, and builtin
+	// with what it imports: the nearest depth that declares the name is the one
+	imports << 'builtin'
+	for layer in import_layers(imports, import_next) {
+		// (a loop, not a closure: a closure made here, once per layer of every call, crashed the
+		// `-prealloc` extractor on Windows, test_a_cli_hands_its_extract_to_the_extractor_built_with_it)
+		mut tier := []TypeCand{}
+		for c in hosts {
+			if layer.any(import_reaches(c.mod, it)) {
+				tier << c
+			}
+		}
+		if tier.len > 0 {
+			return HostTypeRef{
+				ids:      type_ids(tier)
+				inferred: !unique
+			}
+		}
+	}
 	return HostTypeRef{
 		ids: if unique { [hosts[0].id] } else { []string{} }
 	}
+}
+
+// import_layers is the import paths reached from `start` one import further at a time: layer 0
+// is what the modules `start` names import (next, from import_next_of), each later layer what the
+// modules of the layer before import. A path is in one layer at most and never one of `start`,
+// so the walk ends at the first empty layer, an import cycle included.
+fn import_layers(start []string, next map[string][]string) [][]string {
+	mut seen := map[string]bool{}
+	for p in start {
+		seen[p] = true
+	}
+	mut layers := [][]string{}
+	mut from := start.clone()
+	for {
+		mut layer := []string{}
+		for p in from {
+			for q in next[p] or { []string{} } {
+				if !seen[q] {
+					seen[q] = true
+					layer << q
+				}
+			}
+		}
+		if layer.len == 0 {
+			return layers
+		}
+		layers << layer
+		from = layer.clone()
+	}
+	return layers
+}
+
+// import_next_of maps each import path a file writes (imports_of), and `builtin`, to the paths
+// that the modules it reaches (import_reaches) import, from mod_imports, so tests apart.
+fn import_next_of(imports_of map[string][]string, mod_imports map[string][]string) map[string][]string {
+	mut paths := {
+		'builtin': true
+	}
+	for _, imps in imports_of {
+		for imp in imps {
+			paths[imp] = true
+		}
+	}
+	mut next := map[string][]string{}
+	for p, _ in paths {
+		mut out := []string{}
+		for mod, imps in mod_imports {
+			if import_reaches(mod, p) {
+				for imp in imps {
+					if imp !in out {
+						out << imp
+					}
+				}
+			}
+		}
+		next[p] = out
+	}
+	return next
 }
 
 // type_ids is the ids of `cands`, each once, in the order they come.

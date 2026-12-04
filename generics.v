@@ -15,9 +15,10 @@ struct Flow {
 	src string
 }
 
-// expand_type_param_calls returns the edges with each method call on a type
+// expand_type_param_calls makes `sources` the edges with each method call on a type
 // parameter replaced by the methods of the types the parameter stands for, as
-// `inferred` edges. A call with no such type stays as it was. `funcs` holds the
+// `inferred` edges, in the buffer of `sources` when they fit it (EdgeChunks.write_into),
+// once nothing reads `sources` any more. A call with no such type stays as it was. `funcs` holds the
 // generic free functions and the methods and structs that have type parameters, by
 // id. A method of a generic struct, `Box[T].show`, is called on the types its struct is
 // instantiated with, at the receivers of its methods (`sources`, the edges as the
@@ -28,20 +29,25 @@ struct Flow {
 // the call is linked, so the expansion is done again from the start, over `edges`, while
 // such calls give a type not known before (a chain of them is short, so a few passes reach
 // the end).
-fn expand_type_param_calls(edges []Edge, sources []Edge, fields []Symbol, mut inf Infer, funcs map[string]Symbol, unaddressable map[string]bool, variants_of map[string][]string) []Edge {
+fn expand_type_param_calls(edges EdgeChunks, mut sources []Edge, fields []Symbol, mut inf Infer, funcs map[string]Symbol, unaddressable map[string]bool, variants_of map[string][]string) {
 	// the types each type parameter stands for, by instance_key
 	mut instances := map[string][]InferredType{}
 	mut flows := []Flow{}
 	// the type parameters a call site gives a type this can't read (collect_call_sites)
 	mut opaque := map[string]bool{}
-	collect_call_sites(edges, funcs, mut inf, mut instances, mut flows, mut opaque)
+	for chunk in edges.chunks {
+		collect_call_sites(chunk, funcs, mut inf, mut instances, mut flows, mut opaque)
+	}
 	collect_owner_instances(sources, fields, funcs, mut inf, mut instances, mut flows)
 	settle_flows(mut instances, flows)
 	// a call under a comptime check has a type with no instance at all (guarded_instances), and
 	// only_v_provides needs none
-	if instances.len == 0 && !edges.any(it.guards != '' || (it.is_method
-		&& (has_field_any(it.recv_recipe) || it.to in v_provided_methods))) {
-		return edges
+	if instances.len == 0 && !edges.any(fn (e Edge) bool {
+		return e.guards != '' || (e.is_method
+			&& (has_field_any(e.recv_recipe) || e.to in v_provided_methods))
+	}) {
+		edges.write_into(mut sources)
+		return
 	}
 	// the passes that look for new types only collect the calls they link; the expanded edges
 	// are built once, with every type known. Only a method with type parameters of its own
@@ -67,7 +73,7 @@ fn expand_type_param_calls(edges []Edge, sources []Edge, fields []Symbol, mut in
 	settle_opaque(mut opaque, flows)
 	out, _ := expand_edges(edges, instances, opaque, funcs, mut inf, unaddressable, variants_of,
 		true)
-	return out
+	out.write_into(mut sources)
 }
 
 // instance_count is how many types `instances` records in all, which only grows
@@ -301,14 +307,17 @@ fn settle_opaque(mut opaque map[string]bool, flows []Flow) {
 // to a method with type parameters of its own (passes_own_params), whose types a next pass
 // collects. Unless `keep`, it returns only those: the expanded edges, a copy of all of
 // `edges`, are built once, by the last pass.
-fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[string]bool, funcs map[string]Symbol, mut inf Infer, unaddressable map[string]bool, variants_of map[string][]string, keep bool) ([]Edge, []Edge) {
-	mut out := []Edge{cap: if keep { edges.len } else { 0 }}
+fn expand_edges(edges EdgeChunks, instances map[string][]InferredType, opaque map[string]bool, funcs map[string]Symbol, mut inf Infer, unaddressable map[string]bool, variants_of map[string][]string, keep bool) (EdgeChunks, []Edge) {
+	// in chunks: a call linked to several methods makes more edges than it read, and an array
+	// sized to what it read once doubled to 378 MiB for the vlang graph
+	mut out := EdgeChunks{}
 	// the linked calls that pass arguments to a method with type parameters of its own
 	mut reached := []Edge{}
 	// the edges of the calls in field loops, joined to the rest once every edge is out
 	// (see merge_call_edges)
 	mut field_edges := []Edge{}
-	for e in edges {
+	for i in 0 .. edges.len {
+		e := edges.at(i)
 		// a static call on a type parameter, `T.parse(mut p)`, is each instance's static: its own,
 		// or through an alias the first type that declares it (static_along), or for an enum the
 		// `from` and `from_string` V generates. As for a method call below, the declared ones are
@@ -337,14 +346,14 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 					}
 					if ids.len == 0 {
 						if keep {
-							out << if insts.len > 0 && generated == insts.len && !opaque[key] {
+							out.push(if insts.len > 0 && generated == insts.len && !opaque[key] {
 								Edge{
 									...e
 									provenance: .undeclared
 								}
 							} else {
 								e
-							}
+							})
 						}
 						continue
 					}
@@ -360,7 +369,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 							build:      e.build
 						}
 						if keep {
-							out << ne
+							out.push(ne)
 						}
 						if passes_own_params(e, id, funcs) {
 							reached << ne
@@ -372,7 +381,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 		}
 		if e.kind != .calls || !e.is_method || e.to.contains('.') || e.provenance == .undeclared {
 			if keep {
-				out << e
+				out.push(e)
 			}
 			continue
 		}
@@ -414,14 +423,14 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 		}
 		caller := funcs[e.from] or {
 			if keep {
-				out << e
+				out.push(e)
 			}
 			continue
 		}
 		tps := generic_params(caller)
 		if tps.len == 0 {
 			if keep {
-				out << e
+				out.push(e)
 			}
 			continue
 		}
@@ -435,7 +444,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 			}
 			if chained.len == 0 {
 				if keep {
-					out << e
+					out.push(e)
 				}
 			}
 			for id in chained {
@@ -451,7 +460,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 					build:      e.build
 				}
 				if keep {
-					out << ne
+					out.push(ne)
 				}
 				if passes_own_params(e, id, funcs) {
 					reached << ne
@@ -467,7 +476,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 					if field_text := plain_param(field.text, field.mod, tps) {
 						if (instances[instance_key(caller, field_text)] or { []InferredType{} }).any(it.text.starts_with('fn')) {
 							if keep {
-								out << Edge{ ...e, provenance: .undeclared }
+								out.push(Edge{ ...e, provenance: .undeclared })
 							}
 							continue
 						}
@@ -475,7 +484,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 				}
 			}
 			if keep {
-				out << e
+				out.push(e)
 			}
 			continue
 		}
@@ -496,7 +505,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 		}
 		if ids.len == 0 {
 			if keep {
-				out << if only_v_provides(e, inf) || (insts.len > 0
+				out.push(if only_v_provides(e, inf) || (insts.len > 0
 					&& !opaque[instance_key(caller, recv_text)] && written_for_all(e, insts, inf)) {
 					Edge{
 						...e
@@ -504,7 +513,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 					}
 				} else {
 					e
-				}
+				})
 			}
 			continue
 		}
@@ -521,7 +530,7 @@ fn expand_edges(edges []Edge, instances map[string][]InferredType, opaque map[st
 				build:      e.build
 			}
 			if keep {
-				out << ne
+				out.push(ne)
 			}
 			if passes_own_params(e, id, funcs) {
 				reached << ne
@@ -663,12 +672,13 @@ fn field_any_fallback(e Edge, mut inf Infer, unaddressable map[string]bool, vari
 // same caller and callee that is there already, as resolve_edges keeps one edge per
 // callee (and per raw name and comptime conditions, call_key): the edge there keeps its
 // provenance and takes the lines.
-fn merge_call_edges(mut edges []Edge, extra []Edge) {
+fn merge_call_edges(mut edges EdgeChunks, extra []Edge) {
 	if extra.len == 0 {
 		return
 	}
 	mut at := map[string]int{}
-	for i, e in edges {
+	for i in 0 .. edges.len {
+		e := edges.at(i)
 		if e.kind == .calls {
 			k := call_key(e)
 			if k !in at {
@@ -679,11 +689,11 @@ fn merge_call_edges(mut edges []Edge, extra []Edge) {
 	for e in extra {
 		k := call_key(e)
 		if i := at[k] {
-			add_lines(mut edges, i, e)
+			edges.add_lines(i, e)
 			continue
 		}
 		at[k] = edges.len
-		edges << e
+		edges.push(e)
 	}
 }
 
