@@ -737,7 +737,7 @@ fn test_a_project_worktree_extracted_while_the_app_starts_is_its_project() {
 
 // A worktree of a project whose first extract is still running when new_app has read
 // the base is served from the project's own graph, under that file's stamp: the
-// worktree's store has no graph yet.
+// worktree's store had no graph when new_app looked, and the extract puts one there.
 fn test_a_project_worktree_still_extracting_is_served_from_the_project() {
 	fx := folder_fixture('stamp project worktree running')
 	cli := build_cli()
@@ -762,9 +762,12 @@ fn test_a_project_worktree_still_extracting_is_served_from_the_project() {
 		project := os.join_path(cfg.projects_dir, 'main', 'graph.json')
 		assert app.wt.graph == project
 		assert !app.wt.ready && app.wt.running, 'the extract was done before new_app had read a base of 5 files'
-		assert !os.exists(os.join_path(graphify.worktree_store(stores, fx.wt), 'graph.json'))
 		assert app.project_path == project
 		assert app.project_stamp == file_stamp(project)
+		// the extract publishes the store's graph.json before it ends, so it is looked
+		// for only once the extract is done
+		assert app.wait_extract(30 * time.second)
+		assert os.exists(os.join_path(graphify.worktree_store(stores, fx.wt), 'graph.json'))
 	})
 }
 
