@@ -143,11 +143,65 @@ fn git_commit_of(root string) string {
 //   graph.json        persistent, queryable graph
 //   GRAPH_REPORT.md   plain-language summary + suggested queries
 //   manifest.json     metadata + counts
+// and, after graph.json, the hook's file list (write_file_list), so the hook finds a list
+// as new as the graph and need not load the graph to build one. A list that can't be
+// written is reported on stderr and fails nothing: the hook builds it on its next call.
 pub fn write_bundle(g Graph, out_dir string, report ExtractReport) ! {
 	os.mkdir_all(out_dir)!
-	save_graph(g, os.join_path(out_dir, 'graph.json'))!
+	graph_path := os.join_path(out_dir, 'graph.json')
+	save_graph(g, graph_path)!
+	write_file_list(graph_files(g), graph_path) or {
+		eprintln('warning: the hook file list ${file_list_path(graph_path)} was not written (${err}); the hook builds it on its next call')
+	}
 	os.write_file(os.join_path(out_dir, 'GRAPH_REPORT.md'), g.report())!
 	os.write_file(os.join_path(out_dir, 'manifest.json'), g.manifest_json(report))!
+}
+
+// file_list_complete is the last line of a whole file list. A list whose writer stopped
+// part way lacks it, so the hook builds the list again instead of trusting it.
+pub const file_list_complete = '#complete'
+
+// file_list_path is the path of the hook's file list for the graph.json at `graph_path`:
+// the file beside it, named as it is with `.files` added.
+pub fn file_list_path(graph_path string) string {
+	return graph_path + '.files'
+}
+
+// graph_files is the file of each symbol of `g`, lowercased, each once, in the order the
+// symbols first name it. The hook tells from it whether a path it is given is in the graph.
+pub fn graph_files(g Graph) []string {
+	mut seen := map[string]bool{}
+	mut files := []string{}
+	for s in g.symbols {
+		lower := s.file.to_lower()
+		if lower !in seen {
+			seen[lower] = true
+			files << lower
+		}
+	}
+	return files
+}
+
+// FileListBody is a file list as publish writes it: one file per line, then
+// file_list_complete.
+struct FileListBody {
+	files []string
+}
+
+fn (b FileListBody) write_to(mut f os.File) !u64 {
+	mut wrote := u64(0)
+	for file in b.files {
+		wrote += write_cache_piece(mut f, file + '\n')!
+	}
+	wrote += write_cache_piece(mut f, file_list_complete)!
+	return wrote
+}
+
+// write_file_list writes `files` as the hook's file list of the graph.json at `graph_path`
+// (file_list_path), whole, with publish: the list there is the earlier one or all of this
+// one. It returns publish's error and writes nothing else.
+pub fn write_file_list(files []string, graph_path string) ! {
+	publish(file_list_path(graph_path), FileListBody{ files: files })!
 }
 
 // report renders GRAPH_REPORT.md: counts, the most-connected nodes, and a few

@@ -29,10 +29,6 @@ const session_start_context = 'GRAPHIFY GRAPH AVAILABLE. Required workflow for t
 
 const pretooluse_context = 'STOP: graphify graph available. Use query_graph/get_node/get_body instead of scanning files. get_body fetches one declaration by name; get_node shows all relationships with file:line. Only proceed with this file operation if the graph cannot answer the question.'
 
-// The last line of a complete sidecar. A sidecar written by a process that
-// was killed mid-write lacks it, so it is rebuilt instead of trusted.
-const sidecar_complete = '#complete'
-
 fn emit(event_name string, context string) string {
 	mut inner := map[string]json2.Any{}
 	inner['hookEventName'] = json2.Any(event_name)
@@ -58,19 +54,20 @@ fn to_rel(p string, root string) string {
 }
 
 // graph_file_set returns the lowercased set of repo-relative file paths
-// that have nodes in the graph, cached in a sidecar next to graph.json and
-// rebuilt only when graph.json changes. An empty or incomplete sidecar is
-// rebuilt even when its mtime is new enough, so a truncated write cannot
-// stay in use until the next graph update.
+// that have nodes in the graph, read from the file list beside graph.json
+// (graphify.file_list_path), which an extract writes after the graph. A list
+// older than graph.json, empty or incomplete is built again from the graph
+// (graphify.graph_files) and written whole (graphify.write_file_list), so a
+// truncated write cannot stay in use until the next graph update.
 fn graph_file_set(graph_path string) ?map[string]bool {
-	cache_path := graph_path + '.files'
+	cache_path := graphify.file_list_path(graph_path)
 	graph_mtime := os.file_last_mod_unix(graph_path)
 	fresh := os.exists(cache_path) && os.file_last_mod_unix(cache_path) >= graph_mtime
 
 	mut set := map[string]bool{}
 	if fresh {
 		lines := os.read_lines(cache_path) or { []string{} }
-		if lines.len > 1 && lines.last() == sidecar_complete {
+		if lines.len > 1 && lines.last() == graphify.file_list_complete {
 			for line in lines[..lines.len - 1] {
 				if line != '' {
 					set[line] = true
@@ -84,16 +81,11 @@ fn graph_file_set(graph_path string) ?map[string]bool {
 	}
 
 	g := graphify.load_graph(graph_path) or { return none }
-	mut out_lines := []string{cap: g.symbols.len}
-	for s in g.symbols {
-		lower := s.file.to_lower()
-		if lower !in set {
-			set[lower] = true
-			out_lines << lower
-		}
+	files := graphify.graph_files(g)
+	graphify.write_file_list(files, graph_path) or {}
+	for f in files {
+		set[f] = true
 	}
-	out_lines << sidecar_complete
-	os.write_file(cache_path, out_lines.join('\n')) or {}
 	return set
 }
 

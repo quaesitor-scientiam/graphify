@@ -1286,6 +1286,20 @@ edits elsewhere aren't reported (they're the normal state of a checkout being
 worked on, and hashing every file per query would cost more than the query),
 and a query result names symbols from the graph, not their current text.
 
+**The hook's file list (December 2026).** The hook decides whether a path is in the
+graph from `graph.json.files`, the list of every file a symbol of the graph is in. An
+extract writes it right after `graph.json` (`write_bundle`, `write_file_list`), so the hook
+finds a list as new as the graph. Before, the first hook call after each update built the
+list itself, and on the vlang graph (154 MB) that took 10.4 s, past the 10 s a hook was
+first given, so every call was cut off before it saved the list. A list the extract
+couldn't write is reported on stderr, and the hook builds it on its next call, as before.
+
+Still open: the hook trusts a list whose time is no older than `graph.json`'s. A hook
+that began building the list from the old graph and finishes after a new graph is
+published writes the old graph's list with a newer time, and it is trusted until the next
+update. Reminders are then wrong only for the files that update added or removed.
+Recording the graph's size and time in the list, and checking them, would close it.
+
 ## 5. Large-graph visualization limits
 
 SVG and HTML exports intentionally cap the rendered view at 300 symbols so
