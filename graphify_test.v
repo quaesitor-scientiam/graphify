@@ -5,6 +5,8 @@ import time
 import x.json2
 import strings
 import crypto.sha256
+import v.parser
+import v.pref
 
 fn C.LockFile(file voidptr, offset_low u32, offset_high u32, bytes_low u32, bytes_high u32) int
 
@@ -20204,6 +20206,27 @@ fn test_a_function_of_a_builtin_file_beside_a_program_keeps_the_call_from_a_type
 	assert plain_calls(g, 'caller', 'tok') == ['src.tok@src/b.v:extracted']
 }
 
+// tmpl_literal_span is the byte offset and end of the one function literal V's parser makes for the
+// file at `path`, read with the extractor's settings (extract_v3). It panics when the file has none or
+// more than one.
+fn tmpl_literal_span(path string) (int, int) {
+	mut prefs := pref.new_preferences()
+	prefs.preserve_comptime_conditionals = true
+	prefs.supports_inline_asm = true
+	mut p := parser.Parser.new(prefs)
+	a := p.parse_file(path)
+	mut spans := [][]int{}
+	for n in a.nodes {
+		if n.kind == .fn_literal {
+			spans << [int(n.pos.offset), int(n.pos.end)]
+		}
+	}
+	if spans.len != 1 {
+		panic('${path}: ${spans.len} function literals, not one: ${spans}')
+	}
+	return spans[0][0], spans[0][1]
+}
+
 fn test_a_template_whose_position_holds_fn_text_keeps_its_locals() {
 	// compiled: prints `hello Sss`. A lowered template's literal has a position in the text the parser
 	// generated, here byte 5 of the file: `fn first`, which is no literal, and `fn (r Zed) ...`, which
@@ -20224,10 +20247,25 @@ fn test_a_template_whose_position_holds_fn_text_keeps_its_locals() {
 		resolve_edges(mut g)
 		return plain_calls(g, 't', 'which').map(it.all_before(':'))
 	}
-	// the literal's span ends at byte 97 here, so these three hold a `}` at byte 96
-	no_fn := '// x\n// ( ${'c'.repeat(86)}}\n'
-	no_list := '// x\nfn first() {\n// ${'c'.repeat(75)}}\n}\n\n'
-	fooled := '// x\nfn (r Zed) later() {\n// ${'c'.repeat(67)}}\n}\n\nstruct Zed {}\n\n'
+	// The span is where the generated text has the literal, which differs between V versions (5..97
+	// at V 6701135, 5..153 at 9763126) and not with the file's head, so it is measured, and these
+	// three hold a `}` at its last byte.
+	probe := os.join_path(dir, 'a.v')
+	os.write_file(probe, '// x\nfn first() {}\n\n' + body) or { panic(err) }
+	start, end := tmpl_literal_span(probe)
+	assert start == 5, 'the literal starts at ${start}; the heads below put `fn` at 5'
+	brace_at := fn [end] (prefix string, rest string) string {
+		return prefix + 'c'.repeat(end - 1 - prefix.len) + '}' + rest
+	}
+	no_fn := brace_at('// x\n// ( ', '\n')
+	no_list := brace_at('// x\nfn first() {\n// ', '\n}\n\n')
+	fooled := brace_at('// x\nfn (r Zed) later() {\n// ', '\n}\n\nstruct Zed {}\n\n')
+	for h in [no_fn, no_list, fooled] {
+		assert h.len > end && h[end - 1] == `}`, h
+		os.write_file(probe, h + body) or { panic(err) }
+		h_start, h_end := tmpl_literal_span(probe)
+		assert h_start == start && h_end == end, h
+	}
 	for head in ['// x\nfn first() {}\n\n', '// x\nfn (r Zed) later() {}\n\nstruct Zed {}\n\n', no_fn, no_list] {
 		assert calls_with(head) == ['lib.m.Sss.which'], head
 	}
