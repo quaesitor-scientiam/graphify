@@ -24420,3 +24420,106 @@ fn test_an_embed_named_through_its_module_is_not_its_test_files_type() {
 	rows := edge_rows(g, 'app.App.go', .calls)
 	assert rows == ['app.App.go|lib.Context.text|calls|inferred|[11]|'], rows.str()
 }
+
+// The hook's file list is written with the graph: beside graph.json, no older than it (the
+// hook trusts a list at least as new as the graph and rebuilds any other from the graph,
+// which took 10.4 s for vlang's), each symbol's file lowercased and once, then the line
+// that says the list is whole. A list left by an earlier graph is replaced.
+fn test_write_bundle_writes_the_hook_file_list_beside_the_graph() {
+	root := write_tree('hook_file_list', {
+		'Upper.v': 'module demo\n\npub fn first() {}\n\npub fn second() {}\n'
+		'b.v':     'module demo\n\npub fn third() {}\n'
+	})
+	out := root + '_out'
+	defer {
+		os.rmdir_all(root) or {}
+		os.rmdir_all(out) or {}
+	}
+	os.mkdir_all(out) or { panic(err) }
+	list := os.join_path(out, 'graph.json.files')
+	os.write_file(list, 'stale.v\n${file_list_complete}') or { panic(err) }
+	g := build_graph(Options{ root: root })
+	write_bundle(g, out, ExtractReport{}) or { panic(err) }
+	assert file_list_path(os.join_path(out, 'graph.json')) == list
+	lines := os.read_lines(list) or { panic(err) }
+	assert lines.len > 1 && lines.last() == file_list_complete, lines.str()
+	files := lines[..lines.len - 1]
+	mut want := map[string]bool{}
+	for s in g.symbols {
+		want[s.file.to_lower()] = true
+	}
+	mut got := map[string]bool{}
+	for f in files {
+		assert f !in got, '${f} is listed twice'
+		got[f] = true
+	}
+	assert got == want, files.str()
+	assert 'upper.v' in got && 'b.v' in got && 'stale.v' !in got, files.str()
+	mut first_named := []string{}
+	for s in g.symbols {
+		if s.file.to_lower() !in first_named {
+			first_named << s.file.to_lower()
+		}
+	}
+	assert files == first_named, 'not in the order the symbols first name them: ${files}'
+	assert os.file_last_mod_unix(list) >= os.file_last_mod_unix(os.join_path(out, 'graph.json'))
+}
+
+// A file list that can't be written (a folder has its name) leaves the extract whole: the
+// graph and its manifest are written, the folder is left as it was, and write_bundle
+// succeeds, since the hook builds the list from the graph on its next call. The warning it
+// prints on stderr names the list's path, which is read back by pointing stderr at a file
+// while write_bundle runs.
+fn test_a_file_list_that_cannot_be_written_leaves_the_bundle_whole() {
+	root := write_tree('hook_file_list_blocked', {
+		'a.v': 'module demo\n\npub fn first() {}\n'
+	})
+	out := root + '_out'
+	stderr_path := root + '_stderr.txt'
+	defer {
+		os.rmdir_all(root) or {}
+		os.rmdir_all(out) or {}
+		os.rm(stderr_path) or {}
+	}
+	list := os.join_path(out, 'graph.json.files')
+	os.mkdir_all(list) or { panic(err) }
+	g := build_graph(Options{ root: root })
+	mut stderr_file := os.create(stderr_path) or { panic(err) }
+	saved_stderr := os.fd_dup(2)
+	assert saved_stderr != -1
+	assert os.fd_dup2(stderr_file.fd, 2) != -1
+	mut failed := ''
+	write_bundle(g, out, ExtractReport{}) or { failed = err.msg() }
+	restored := os.fd_dup2(saved_stderr, 2)
+	os.fd_close(saved_stderr)
+	stderr_file.close()
+	assert restored != -1
+	assert failed == '', 'write_bundle failed: ${failed}'
+	printed := os.read_file(stderr_path) or { panic(err) }
+	assert printed.contains('warning: the hook file list ${list} was not written'), printed
+	assert os.is_file(os.join_path(out, 'graph.json'))
+	assert os.is_file(os.join_path(out, 'manifest.json'))
+	assert os.is_dir(list)
+	inside := os.ls(list) or { panic(err) }
+	assert inside == [], 'the list was moved into the folder: ${inside}'
+}
+
+// A graph that can't be written leaves no file list: a list written for it would be trusted
+// as the list of the graph.json already there, which it is not of.
+fn test_a_graph_that_cannot_be_written_leaves_no_file_list() {
+	root := write_tree('hook_file_list_no_graph', {
+		'a.v': 'module demo\n\npub fn first() {}\n'
+	})
+	out := root + '_out'
+	defer {
+		os.rmdir_all(root) or {}
+		os.rmdir_all(out) or {}
+	}
+	os.mkdir_all(os.join_path(out, 'graph.json')) or { panic(err) }
+	g := build_graph(Options{ root: root })
+	write_bundle(g, out, ExtractReport{}) or {
+		assert !os.exists(os.join_path(out, 'graph.json.files'))
+		return
+	}
+	assert false, 'a graph was written over a folder'
+}
