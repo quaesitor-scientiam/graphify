@@ -228,6 +228,51 @@ outside `vlib/v`. A full-`vlib` corpus would likely read better.
 
 Harness: `S:\gf-bench2\run_bench.ps1` (corpus + runner are outside this repo).
 
+## 2026-11-18: body type references (#175), extraction cost and answer size
+
+#175 added a `references` edge for each type a function body names: about 70,000 more
+edges on the V tree. This measures what that costs. It does not re-run the token A/B
+above, for the reason given at the end.
+
+Setup:
+- the extraction before #175 (`1e839af`) and after (`b4fdde1`), each built with
+  `v -prealloc -o <exe> cmd/cli`, run with `GRAPHIFY_NO_EXTRACTOR=1` so each build times
+  itself;
+- a frozen copy of the V tree at `eeee53a268` (`git archive`, 10,127 `.v` files), read by
+  both;
+- 3 cold runs each (output folder removed first), alternating, on Windows.
+
+| | before #175 | after #175 |
+| --- | --- | --- |
+| extraction time | 40.8 / 44.8 / 42.7 s (mean 42.8) | 41.4 / 42.4 / 44.8 s (mean 42.9) |
+| `graph.json` | 143.0 MB | 152.2 MB (+6.5%) |
+| edges | 695,027 | 764,746 (+69,719) |
+| references | 161,222 | 230,941 |
+
+The time difference is inside the ±2 s spread between runs: the body walk already visits
+every node for calls, and the type uses are read on the same pass.
+
+Answer size of `graphify explain <symbol> --graph <graph.json>` (the CLI form of the MCP
+`get_node`), in characters:
+
+| symbol | before | after |
+| --- | --- | --- |
+| `vlib.builtin.string` | 2,562 | 2,542 |
+| `vlib.os.File` | 2,454 | 2,448 |
+| `int` (a list of the 16 declarations of that name) | 1,495 | 1,495 |
+| `vlib.net.http.Server` | 2,495 | 4,330 (+74%) |
+
+Each relationship list stops at 40 entries and "… (+N more)". A heavily used type was
+already at that cap and doesn't grow; one with few referrers before, like
+`net.http.Server`, grows until it reaches it. So an answer grows by at most its lists
+filling to the cap, and `query` stays inside its token budget (2,000 by default). That
+bound is why the token A/B was not re-run: the most an answer can change is a few
+thousand characters, small next to what the A/B measures.
+
+Not measured: `neighbors`, and the order `overview` ranks the most-connected symbols
+in now that references count. Harness: a PowerShell script in the session scratchpad
+(each run under a 15-minute limit), not kept in the repo.
+
 ## Verdict
 
 The premise **survives, narrowly**. Two numbers that must not be conflated:
