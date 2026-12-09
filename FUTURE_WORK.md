@@ -2550,3 +2550,58 @@ Not changed:
 - Only routes up to 10 calls longer than the shortest are found. A longer one, of
   any build, is neither listed nor counted.
 - The benchmark has not been re-run with this.
+
+## 13. V project workflows and dependency context
+
+Graphify already resolves calls through vlib and `~/.vmodules`, records source
+and extractor freshness, carries build conditions into graph answers, and can
+diff graph snapshots. The next useful work is to make those facts more directly
+actionable in common V workflows, rather than add another generic graph view.
+
+### Impact-aware test plans
+
+Given a changed symbol or file, show the callers and the `_test.v` files that
+exercise the affected code, then suggest the smallest relevant `v test` command
+or commands. Respect V's build-unit boundaries: test files are separate
+programs, and visibility differs between module tests, standalone tests, and
+`main` programs. Keep the result as a proposed test plan; do not run tests as a
+side effect of a graph query. Measure the plan against manually selected tests
+on vlib, veb, and independent `~/.vmodules` projects, checking both missed tests
+and unnecessary test commands.
+
+### Dependency provenance
+
+When an answer reaches a declaration in vlib or `~/.vmodules`, make its source
+checkout and revision easy to inspect alongside the existing `[library]` mark.
+Where available, connect the imported module to the project's `v.mod` entry.
+A moved revision is already reported: `stale_note` notes each library root and
+each VMODULES module whose checkout is now at another commit than the one the
+graph read. It does not notice when the root itself would now be another folder
+(VROOT or VMODULES set elsewhere); it notes once per answer, not at the
+declaration it concerns; and a module that no git checkout inside the VMODULES
+folder holds (one copied in by hand) records no commit, so a change to it is
+never noted. The V tree and the VMODULES folder record the commit of whatever
+checkout holds them: none for a release download, and for a folder inside
+another repository that repository's commit, so a change there is noted only
+once that repository moves. Report those three. This should build on the existing
+library roots and freshness metadata, not claim version certainty when V's
+module metadata does not provide it.
+
+### Build-specific views
+
+Build conditions are already retained on declarations, calls, and routes. Add
+an optional build filter to graph queries and explanations so a user can ask
+for the default build or a selected OS, architecture, backend, or `-d` option
+without losing the all-build view. Reuse the existing condition logic; verify
+that filtering never combines incompatible branches and that unfiltered
+answers remain unchanged. Benchmark the filtered and unfiltered answers on
+vlib, veb, and projects with meaningful platform or comptime branches.
+
+### Evaluation gate
+
+Use these V-specific workflows to decide whether each feature helps: compare
+answer completeness and command usefulness on a small, version-pinned corpus
+covering the V compiler, a veb application, and modules from `~/.vmodules`.
+Keep the source commit, V compiler revision, dependency roots, and build options
+with each result so changes in V's evolving compiler and module ecosystem are
+not mistaken for Graphify regressions.
