@@ -1215,6 +1215,19 @@ that declares `fn run()`, `s.run()` on a struct field `run fn ()` is linked to `
 extracted, in the same edge as a plain `run()` beside it, though it calls the field's value. Graphify `1a0e5fb`
 does the same.
 
+**`$if T !is X` and `$if T is $struct` guard nothing (December 2026).** A call that depends on T,
+such as `x.m()` in `fn g[T](x T)`, reaches every instance of T under either condition. With
+`g(Alpha{})`, `g(Beta{})` and `g(Kind.one)` (two structs and an enum), V compiles the block of
+`$if T !is Alpha` for Beta and Kind and its `$else` for Alpha only, and the block of
+`$if T is $struct` for Alpha and Beta only; `&Alpha` and `?Alpha` are no struct to V either. A
+change that guarded both was tried and dropped: it gave byte-identical graphs of vlang, gui, c2v
+and graphify itself. The two vlib uses read wrap `T.name` and `$for field in T.fields`
+(`flag_to.v`) and `$compile_error` (`lockfree/counter.v`), with no method call on T; why none of
+vlib's other `!is` uses (`T !is Element` in `x.encoding.asn1`, `T !is $struct` in `toml`) changed
+an edge was not looked into. The change also left the `$else` of `!is` reaching every instance;
+the fix chosen for it was for the walk to narrow a value of T to X there, as it does in the
+block of `$if T is X`. Worth doing when a real tree shows such a call.
+
 The raw edge is retained and `explain` reports ambiguous callers rather than
 inventing links. A future opt-in deep mode could run the checker over a whole
 project, but given the small remainder, it would need to address these
