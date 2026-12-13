@@ -155,8 +155,8 @@ so a change to any of them shows its caller. A method call to one used to stay
 unresolved, since the receiver's type isn't checked (23 calls on the V compiler's
 tree at an earlier commit). On `c6bb06f5` no unresolved call is a method call to a
 per-platform declaration: the only unresolved calls that share a name with one are a
-function-typed field's call and two array `index` calls. And a C function's result (`C.PQerrorMessage(...)`) has the C
-type, which the graph doesn't name.
+function-typed field's call and two array `index` calls. A C function's result (`C.PQerrorMessage(...)`) had the C
+type, which the graph didn't name; since C bindings are symbols (below) a method on it is found.
 
 A call in a constant's, global's or struct field's initializer (`const x = f()`, `n int = f()`) is recorded as made by that declaration. Its caller id is set after the renames that give colliding declarations their own ids (`resolve_initializer_callers`), so a constant that shares a name with a function keeps its own calls. On the V compiler's tree that adds 2,023 call edges. On a 300-name sample per group, checking the graph's caller files against the source (string literals, comments and casts excluded): names declared once 98.2% → 98.7%, names declared in several files 97.5% → 98.2%.
 
@@ -165,7 +165,7 @@ A call on the result of a function declared once per platform is typed when ever
 
 A fixed-size array literal (`['Jan', 'Feb']!`) is a postfix node over an array literal, which the recipe code didn't read, so its elements had no type. Its recipe is now the literal's (`.postfix` in recipe). On the V compiler's tree that resolves a loop over `const month_names = [...]!` and 28 other calls.
 
-A call of a parameter of function type (`h fn () Doc`) has the function's return type (`fn_return`, in infer.v). A generic call's map or array type argument (`json.decode[map[string]json.Any](s)`) is named as written, so the type it returns is known. What's left among the receivers on the V compiler's tree is mostly generic: a return type that is a type parameter of a generic function (`extract[H]`), or of a method (`reflect[T]()`), whose own type parameters aren't stored, and a module the tree doesn't have (`markdown`). The variable of a `$for field in T.fields` loop is a builtin `FieldData` (`comptime_for` in the walk), so its `attrs` and `name` are typed.
+A call of a parameter of function type (`h fn () Doc`) has the function's return type (`fn_return`, in infer.v). A generic call's map or array type argument (`json.decode[map[string]json.Any](s)`) is named as written, so the type it returns is known. What's left among the receivers on the V compiler's tree is mostly generic: a return type that is a type parameter of a generic function (`extract[H]`), or of a method (`reflect[T]()`), whose own type parameters weren't stored (they are now, `tparams`, below), and a module the tree doesn't have (`markdown`). The variable of a `$for field in T.fields` loop is a builtin `FieldData` (`comptime_for` in the walk), so its `attrs` and `name` are typed.
 
 A member of an enum (`Colour.red`) is a value of the enum's type, when the name before it is an enum and not a constant (`enum_type` and `is_enum`, in infer.v). A method on that value is then found as on any type: `str()` on an enum that declares none is one V writes, so it is undeclared, and a `@[flag]` enum's `has()` and `set()` are too. A local initialized from a member (`flags := ArrayFlags.is_slice | ...`) has the enum's type, so `flags.set(...)` no longer links to an unrelated `array.set`. On the V compiler's tree that is 23 fewer unresolved calls (791 → 768), 14 of them `str()`, and none newly unresolved.
 
@@ -175,10 +175,10 @@ A generic type argument written out (`json.decode[[]map[string]json.Any](s)`) is
 
 A directory whose `alias.v` holds `@[alias: '@VMODROOT/<path>']` stands for the module at that path, as V's module aliasing does: `import x.json2` is `vlib/json2`. `alias_dir_target` (in backend_common.v) reads the target, and `resolve_import` names the module by it, so the module's calls and types resolve. The import keeps the path as written (`from` in its signature, and `f.imports`), since calls are spelled `x.json2.decode`. On the V compiler's tree that resolves 21 more calls, the 15 of `x.json2.decode` and `x.json2.encode` among them, and none is newly unresolved.
 
-Inside `$if field.typ is T` (or `$if method.return_type is T`), the selector `x.$(field.name)` (or `x.$method()`) has the type T. `comptime_pin` reads the condition as the type it fixes, the walk carries it into the block in `pins` (set by the `.comptime_if` case), and the recipe reads it (`comptime_field_pin` and the method form). Unpinned, a field's type differs from field to field, so the call is left unresolved: a `$map` condition, a `!is`, or a compound one fixes nothing. On the V compiler's tree that resolves 5 calls more (692 → 687), 4 of them `str()`, and one `str()` on a struct that declares none is undeclared. What stays unresolved in this group is a generic receiver (`encode_struct[T]`), a field whose type differs by field with no check, and a method whose return type is the same for every method but not written as a check.
-A map literal's entries are typed by `literal_type` (backend_v.v), which replaces the four-kind table: a rune, a nested literal, a cast or a conversion such as `Any(1)` or `json.Any(1)`, and an arithmetic or shift of these. So `{'a': `a`}` is a `map[string]rune`, and a `str()` on it is one V writes, not a call of some other type's `str`. `typeof(x)` is a string with `.idx` and `.name`, and `dump(x)` has x's type. `<-c` is the element of the channel `c` (`elem_type`, in infer.v). On the V compiler's tree that resolves 78 calls more (687 → 609), 17 of them `str()`, and 8 `str()` calls on values that declare none are undeclared. Left alone: comptime receivers (14 callers, covered by the comptime pins), `>>>` (its result is unsigned, which a plain recipe gets wrong), a `sql` block, and enum-literal keys.
+Inside `$if field.typ is T` (or `$if method.return_type is T`), the selector `x.$(field.name)` (or `x.$method()`) has the type T. `comptime_pin` reads the condition as the type it fixes, the walk carries it into the block in `pins` (set by the `.comptime_if` case), and the recipe reads it (`comptime_field_pin` and the method form). Unpinned, a field's type differs from field to field, so the call is left unresolved: a `$map` condition, a `!is`, or a compound one fixes nothing. On the V compiler's tree that resolves 5 calls more (692 → 687), 4 of them `str()`, and one `str()` on a struct that declares none is undeclared. What stays unresolved in this group is a field whose type differs by field with no check, and a method whose return type is the same for every method but not written as a check. A generic receiver (`encode_struct[T]`), also left here then, is linked since #65 (`expand_type_param_calls`, below).
+A map literal's entries are typed by `literal_type` (backend_v.v), which replaces the four-kind table: a rune, a nested literal, a cast or a conversion such as `Any(1)` or `json.Any(1)`, and an arithmetic or shift of these. So `{'a': `a`}` is a `map[string]rune`, and a `str()` on it is one V writes, not a call of some other type's `str`. `typeof(x)` is a string with `.idx` and `.name`, and `dump(x)` has x's type. `<-c` is the element of the channel `c` (`elem_type`, in infer.v). On the V compiler's tree that resolves 78 calls more (687 → 609), 17 of them `str()`, and 8 `str()` calls on values that declare none are undeclared. Left alone: comptime receivers (14 callers, covered by the comptime pins), `>>>` (its result is unsigned, which a plain recipe gets wrong), a `sql` block, and enum-literal keys. The last three are typed now ("Four receivers the source states were lost" and "Four receivers from the C and thread code", below).
 
-A type parameter `T` is an unknown type to the graph, so a method on a value typed `T` finds nothing and falls to name matching. Inside `$if T is X { ... }`, V compiles the block only when `T` is `X`, so the block's `T` is `X` (`retyped`, in backend_v.v, and the `ct:` recipe step, read by `comptime_type`, in infer.v). The same holds for a variable of type `T` in `$if v is X`. An interface is not narrowed (`iface_ids`), since `T is Shape` holds for every type implementing `Shape`, and the call is not `Shape.str`. What stays unresolved in this group is a generic receiver with no check, which has one type per instantiation, and a `T` whose check is `$int` or another kind of type, which names no one type. On the V compiler's tree that resolves 6 calls more (609 → 603), 4 of them `str()`, and none is newly unresolved.
+A type parameter `T` is an unknown type to the graph, so a method on a value typed `T` finds nothing and falls to name matching. Inside `$if T is X { ... }`, V compiles the block only when `T` is `X`, so the block's `T` is `X` (`retyped`, in backend_v.v, and the `ct:` recipe step, read by `comptime_type`, in infer.v). The same holds for a variable of type `T` in `$if v is X`. An interface is not narrowed (`iface_ids`), since `T is Shape` holds for every type implementing `Shape`, and the call is not `Shape.str`. A generic receiver with no check, which has one type per instantiation, was left here and is linked to each instance since #65 (below). What stays unresolved in this group is a `T` whose check is `$int` or another kind of type, which names no one type. On the V compiler's tree that resolves 6 calls more (609 → 603), 4 of them `str()`, and none is newly unresolved.
 
 The first kind is 40 calls on the V compiler's tree at `c6bb06f5` (13 `str()`, 5 `type_name()`, and the rest, many of them in V's compiler tests and a few in `json2`, `json5`, `strconv`, `redis` and `cbor`). Linking them needs the types each generic is instantiated with, and most instantiations are inferred from the arguments rather than written: `format_thousands` has 2 explicit `[T]` call sites and 33 inferred ones, and `drop_owned` has 2 and 63. Resolving them means recording the type arguments at each generic call site, inferring those given as arguments, and linking each call to the method of every type it is instantiated with. That is now done for a non-method call of a free generic function (October 2026): each call records its argument recipes (`arg_sites`, in backend_v.v), the types a type parameter takes are read from them (`expand_type_param_calls`, in generics.v), and a method call on the parameter links to each type's method as an `inferred` edge. On the vlang tree that resolves 14 of the 82 bare-name calls on type parameters (343 → 329 unresolved), adds 38 inferred edges and removes none. The rest of that list is done too. A method of a generic struct links its type parameter to each instantiation of the struct, which is read from its receivers and field types (`expand_type_param_calls` and `instance_key`, in generics.v). An explicit type argument on a generic static method names its result, since the header `fn Box.new[T]` is found by its source name (`source_name`, in backend_v.v). A bare call in a method that no function of the module answers is the receiver's method of that name, as V calls it (`implicit_receiver_call`, in graphify.v). A type parameter passed on to another generic function, or built into a generic struct, takes the types of the one it comes from, followed to a fixed point (`Flow`, in generics.v). The `push_pq` case was a `mut` parameter: its signature writes the parameter as `&[]T`, which the parameter type did not strip, fixed in #65. A call on the result of such a call, `el.tag().bytes()`, takes the result type of each instance's method. With #65 to #67 and this change, the unresolved calls on the vlang tree fall from 364 to 348, and no call inside a generic struct stays unresolved. A call in a comptime branch on a type parameter, `$if T.unaliased_typ is string` or `$if T is X` with its `$else` blocks, is linked only to the instances that branch is compiled for, where the test is decided: an interface, an option, an array, a map, an enum, a sum type, a primitive, or a type's name (`guarded_instances`, in generics.v). A test on a generic or interface name, and `$struct`, keep every instance. Two edges this removed were wrong: `drop_owned[T]` to `IError.free`, which the `$interface` instance never compiles, and `ConcurrentMap.shard_for` to `string.str`, which the `$else` branch does not compile for a string key. Each call under a different branch is now its own edge, so a call that the old one-edge-per-callee merge hid can show as unresolved.
 
@@ -248,7 +248,7 @@ A generic call's type argument can be a generic struct, as in `json.decode[AnySt
 
 A method a module declares on an array or map type is found from a file that names the type through an import. `method_on` (infer.v) tried only the builtin `array` and `map` methods on such a receiver, so toml's `value` on `map[string]Any`, `as_strings` on `[]Any` and `to_toml` never matched a receiver written `map[string]toml.Any`. `owner_matches` compares the declared owner with the written one token by token: each name must be the declared one, written from its own module or through an import that reaches that module, as the resolver matches imports (`import_reaches`). The exact-text match still goes first, so a generic `[]T` is unchanged. A candidate must also be in a module the file can name (its own, builtin, or imported), so the JS backend's `[]string.sort` does not stand in for the builtin one. On the V compiler's tree that resolves 12 calls. Sixteen `str()` calls, labelled undeclared, now go to the json2 `[]Any` and `map[string]Any` declarations they name. Left alone: an owner with a generic element (`[]T`, `map[K]V`), which the generic receivers already cover.
 
-A `.map(...)` with no stated result gave its receiver builtin's `array` (`array.map` returns `array`), which no `[]string` owner matches, so a method the element type decides was lost. `follow_steps` (infer.v) now gives the result the type `[]`, an array of an element the graph doesn't know. `join` is then the one method V declares on a `[]string` alone, so `method_on` takes `[]string.join` for it (`string_array_methods`). The rule is limited to `join` on purpose: V generates `str()` for every array, so a builtin `[]string.str` says nothing about the receiver, and a rule over all names re-pointed `str` and a fixed-array `string` to the wrong declarations. On the V compiler's tree that resolves nine `join` calls, and two more on `string` (a `trim` and a `contains` after the `join`, now typed by its result). Two calls that linked to `net/http`'s `Header.join` by name are on a `[]string` and go to `[]string.join`. Left alone: a `.map(...)` followed by a method on the element (`trim`, `to_lower`), which needs the closure's own type.
+A `.map(...)` with no stated result gave its receiver builtin's `array` (`array.map` returns `array`), which no `[]string` owner matches, so a method the element type decides was lost. `follow_steps` (infer.v) now gives the result the type `[]`, an array of an element the graph doesn't know. `join` is then the one method V declares on a `[]string` alone, so `method_on` takes `[]string.join` for it (`string_array_methods`). The rule is limited to `join` on purpose: V generates `str()` for every array, so a builtin `[]string.str` says nothing about the receiver, and a rule over all names re-pointed `str` and a fixed-array `string` to the wrong declarations. On the V compiler's tree that resolves nine `join` calls, and two more on `string` (a `trim` and a `contains` after the `join`, now typed by its result). Two calls that linked to `net/http`'s `Header.join` by name are on a `[]string` and go to `[]string.join`. Left alone: a `.map(...)` followed by a method on the element (`trim`, `to_lower`), which needs the closure's own type. A `.map(it.m())` is typed since #74 (`mapit:`, in the veb paragraph below).
 
 Builtin declares `repeat` as returning an untyped `array`, as it does `map`, but a repeat keeps its elements: the result of `xs.repeat(n)` has `xs`'s own type. `follow_steps` (infer.v) gives it that type, so an element of it (`values.repeat(3)[0].change()`) and a method on it (`bs.repeat(2).hex()`) are found. Unlike `map`, the element type is known here, so the result is typed, not `[]`. On the V compiler's tree that resolves five calls: three new edges (`change` and `get_value` on a repeated interface value, `bytes` on a repeated string) and two `hex` calls on a repeated `[]u8`, which merge into `[]u8.hex` edges their functions already had.
 
@@ -267,13 +267,14 @@ calls are unresolved, and 3,013 bare-name calls are already undeclared (function
 values, runtime helpers, `wait()` on a thread, and the rest of the rules above).
 The cases checked are method calls on values of a type parameter, which the
 generic receivers paragraph leaves unresolved (`work D` in `crypto/hmac`, and
-`digest := h()` where `h fn () H` in `crypto/hkdf`), and JS declarations
+`digest := h()` where `h fn () H` in `crypto/hkdf`; both resolved since, under
+Function-typed parameters below), and JS declarations
 (`JS.Array.prototype.constructor()`). A multi-line chain is not the cause: 2 of
 the 3,368 bare-name calls sit on a continuation line of one. A string literal
 receiver is typed and resolves (`'Hello World!'.hex()`).
 
 JS host calls (October 2026). A `fn JS.name` binding is deliberately not a symbol
-(`extract_from_ast` skips it), so a call into the JS host has no declaration to
+(`extract_fn` skips it), so a call into the JS host has no declaration to
 resolve to, and it is `external`, the class `JS.parseInt` already had. Two shapes
 were unresolved, or linked to a same-named V function, and are external now. A
 static member of a binding, `JS.Promise.race(p)` or `JS.Math.abs(x)`, keeps its full
@@ -304,7 +305,8 @@ hkdf and hmac calls resolve: unresolved calls go from 309 to 297, 18 links are a
 none is lost. The instances are the ones the extraction can see. `new_digest` in
 `prekeyed_hmac` is a local `if` over function values, which has no recipe, so
 `Hmac[D].reset` links to sha1's `copy_from` only, not to sha224's or sha256's. Not examined:
-the `test_digest_implements_hash` calls in the crypto tests (`free`, `size`), and veb.
+the `test_digest_implements_hash` calls in the crypto tests (`free`, `size`). veb was examined
+later (below).
 
 Fields of a type parameter, and explicit type arguments (October 2026). A method on a field
 of a type parameter, `ctx.req.header.get()` on a `ctx T`, takes that field of each instance of
@@ -647,7 +649,7 @@ vlang `aba4d07278`, five causes with a fix of their own:
   A function named as a value is a function (`named_fn_type`, in infer.v), so
   `[a, b].index(b)` is an array's, and `to_fixed_size()` is a method V provides (7
   calls, 3 of them now linked to builtin's `array.index` and `array.contains`). Not
-  done: `MyEnum.from_string()` under `import mod { MyEnum }`. The call is named bare,
+  done then, taken later (the selective-import item further down): `MyEnum.from_string()` under `import mod { MyEnum }`. The call is named bare,
   and qualifying it with the import breaks a static call of a module whose directory
   has another name (`import zmod_foo { Foo }`), so the graph would need each file's
   selective names kept beside the call.
@@ -789,7 +791,9 @@ and a parameter such as `fn () T`.
 Still unresolved, looked at and left: a generic struct instantiated from another module,
 `codec.Store[codec.Paper]{}` in app, gives its methods no instance: the owner is keyed
 as written (`codec.Store`), not by its module's id. A call on the result of its method is
-typed, on master too, and a test now holds that.
+typed, on master too, and a test now holds that. At `4640b0a` the instance is found: a
+fixture of this shape links `codec.Store[T].fold_item` to `codec.Paper.fold` and not to a
+second module type's `fold`.
 
 **What V provides, and more receivers typed (November 2026).** The commonest names left were
 `str`, `contains`, `keys`, `type_name` and `clone`, nearly all on a receiver the graph could
@@ -1022,7 +1026,8 @@ function's instances and for its result (`arg_result`).
 On vlang `95a0d5191f`: unresolved calls 64 to 59, the five sites of these shapes. What stays open or as
 it was:
 
-- `T.zero()` isn't taken as V's for a `@[flag]` enum, as nothing here records which enums are flags.
+- `T.zero()` isn't taken as V's for a `@[flag]` enum: which enums are flags is recorded
+  (`flag_here`, `flag_in_mod`, in resolve_edges), but only read for a direct `X.zero()`.
   None is in vlang.
 - An instance of a generic struct, `T.make()` with `T` a `Box[int]`, finds no static, and V refuses the
   call. An instance given through a pointer, `build(&f)`, is read as the type it points to, `Foo`, as
@@ -1147,7 +1152,9 @@ methods. `val.str()` in `comptime_var_param_test.v`, called with `Aa`, now has t
 open: its field loop passes `val.$(field.name)` on, which gives no instance yet. The other trees don't
 change.
 
-**Call recall (November 2026).** The call figures above count the edges the graph has that
+**Call recall (November 2026).** The figures of this paragraph and the two after it predate
+#191 (`7715265`), which moved 845 calls on vlang to their nearest declarations, and were not
+measured again. The call figures above count the edges the graph has that
 V3 agrees with; `sample-accuracy.vsh -kind missing-calls` counts the other way, the calls a
 body writes that have no edge. On vlang `0409a631a7` (graphify `edb7c83`, seed 20261110),
 all 863 sampled places V3 resolves to a declaration of the graph have an edge on their line
@@ -1213,7 +1220,9 @@ each planted change left the graph byte-identical.
 **A call of a function-valued field named like a function (November 2026).** In a module `lib`
 that declares `fn run()`, `s.run()` on a struct field `run fn ()` is linked to `lib.run` as
 extracted, in the same edge as a plain `run()` beside it, though it calls the field's value. Graphify `1a0e5fb`
-does the same.
+does the same. Not reproduced at `4640b0a` (2026-12-12): with a public field with a default,
+a private field, a field with no default, and a call from a method, `s.run()` links the
+field (`lib.Runner.run`) and `run()` links `lib.run`. The shape that shows it is not known.
 
 **`$if T !is X` and `$if T is $struct` guard nothing (December 2026).** A call that depends on T,
 such as `x.m()` in `fn g[T](x T)`, reaches every instance of T under either condition. With
@@ -1279,7 +1288,8 @@ checkout because it reads the captured line range from disk.
 manifest's `source_commit` with the checkout's commit and its `binary_hash`
 with the graphify that would re-extract it (`extractor_of`); the CLI prints the note on
 stderr and the MCP server puts it at the top of a tool result, rechecking at
-most once a minute (one `git rev-parse` and a hash of each binary). The MCP
+most once a minute (a `git rev-parse` of the checkout, of each library root and of
+each library module with a recorded commit, and a hash of each binary). The MCP
 server also reloads `graph.json` when an extract replaces it, and
 `update-vlang-graph.vsh` rebuilds graphify when its code or the `vlib/v`
 directories it compiles in changed. Nothing re-extracts on its own: an automatic refresh would make a
@@ -1333,8 +1343,9 @@ that all three extract the same graph of one vlang commit
 history: why the port was needed, the spike, and how V3's output was matched
 to the old extractor's, including where it deliberately differs.
 
-The extractor (`backend_v.v`, since split into
-`backend_v_notd_graphify_v3.v` and `backend_common.v`) imports `v.ast`,
+The extractor (`backend_v.v`; its V1 code moved later to
+`backend_v_notd_graphify_v3.v`, deleted in `33a6ee1`, with shared code in
+`backend_common.v`) imported `v.ast`,
 `v.parser`, `v.pref`, and `v.token` from V's V1 compiler frontend. Upstream V removed V1 and made V3 the default compiler
 (vlang commit `2a7447b5e5`, #28556): `vlib/v/ast` no longer exists, and
 `v.parser`, `v.pref`, and `v.token` are now V3 modules with different APIs.
@@ -1359,7 +1370,8 @@ establish the following (the feasibility spike below answers all three):
 - how graphify will track V3's frontend as it changes.
 
 The incremental cache is already keyed on the extractor binary's hash, so a
-ported extractor will not reuse cache entries produced by the V1-based one.
+ported extractor will not reuse cache entries produced by the V1-based one. (Since #171
+the key is what was compiled in, `build_cache_key`, with the hash as fallback.)
 
 ### Feasibility spike (October 2026)
 
@@ -1406,8 +1418,8 @@ scope, so every later method whose receiver is also `tc` fails as a
 "redefinition of parameter" and its body is read as garbage at file scope;
 only functions with other parameter names survived. Recovery cannot fix that
 inside one parse, so a file whose parse reports an error is now parsed again
-one top-level declaration at a time (`reparse_by_declaration` in
-`backend_v.v`): each declaration behind the file's module and imports, padded
+one top-level declaration at a time (`reparse_by_declaration` in the V1
+`backend_v.v`, removed with it in `33a6ee1`): each declaration behind the file's module and imports, padded
 so line numbers stay the file's own, with boundaries taken from scanner tokens
 in column 1 so code quoted in a string is never split on. Anything the
 whole-file parse found that the per-declaration parses did not is kept too. On
@@ -1534,8 +1546,9 @@ V3-built CLI gives byte-identical output to the V1-built one for `overview`,
 `explain`, `query`, `path` and `diff`, and with `-prod` loads and summarizes
 the graph in 0.47 s against 0.38 s. So the port is confined to the
 extractor: a V3 `backend_v.v` behind the same functions, with the rest of
-graphify unchanged. Only `backend_v.v` imports V's frontend (`v.ast`,
-`v.parser`, `v.pref`, `v.token`, `v.scanner`).
+graphify unchanged. Only `backend_v.v` imported V's frontend then (`v.ast`,
+`v.parser`, `v.pref`, `v.token`, `v.scanner`); `graph_ops.v` now imports `v.pref`
+too, for `host_target`.
 
 On macOS 27, build V with `-cc cc` for this: a V compiler linked by the
 bundled TCC can start with garbage in its zero-initialized globals and panic
@@ -1743,8 +1756,8 @@ such files in full and extract the same symbols from them. The architecture
 played no part beyond where the parser happened to stop.
 
 Host dependence now comes only from platform conditionals. Extraction parses
-with preferences from `pref.new_preferences()` (`extract_prefs` in
-`backend_v.v`), which default the target OS and architecture to the host's,
+with preferences from `pref.new_preferences()` (`extract_prefs` in the V1
+`backend_v.v`, since removed), which default the target OS and architecture to the host's,
 and the V1 parser evaluates conditionals against them at parse time: a
 top-level `$if` whose condition is false for the target is skipped
 (`comptime_skip_curr_stmts` and `skip_scope()` in V 0.5.2's
@@ -1814,15 +1827,16 @@ and 498,034 edges, field for field, and the same 5 flagged files; only
 fixes listed in §6: every `$if` and `$match` branch kept, `@[if]` guards
 blanked, inline assembly for another architecture not flagged, anonymous
 struct names without the path, and files walked and assembled in sorted
-order. The last also applies to the V1 extractor, whose graphs still differ
-by platform conditionals as described above.
+order. The last also applied to the V1 extractor, whose graphs differed
+by platform conditionals as described above; it was removed in `33a6ee1`.
 
 **V3 resolves this (October 2026, §6).** V3's parser has a
 `preserve_comptime_conditionals` preference, and `extract_v3` sets it. Every
 platform branch is kept, inside `comptime_if` nodes that carry the condition
 text (`windows`, `macos`), so the graph does not depend on the host, and
 Linux-only code is in it: the vlang extract has 1,667 symbols in `*_linux*`
-files. The graph does not record which platform a declaration belongs to.
+files. The graph did not then record which platform a declaration belongs to;
+§12 added that (`Symbol.build`, `Edge.build`).
 
 The effect is larger than the Mac/Windows comparison suggests. On the Mac,
 V3's default mode hides 892 functions, 205 structs, 863 fields and 19,030
@@ -2045,7 +2059,8 @@ Still open:
   roots, and the stale note says when VROOT's commit moved, but not when a
   project builds with another V.
 - A call inside a library generic function that an instance from the project
-  makes (`arrays.map[T]` calling `T.str()`) is not recorded.
+  makes (`arrays.map[T]` calling `T.str()`) is not recorded. That still holds for vlib
+  at `4640b0a`; a module under `~/.vmodules`, kept whole, records it.
 
 ## 11. A project's graph layered on the V tree's
 
@@ -2223,8 +2238,10 @@ over a run of 42 tool calls on the vlang graph, against 4.26 GB). The run's peak
 0.7 GB of garbage that the first calls added to before the collector ran. One collection
 before the first call (`gc_collect`) keeps it at 1.45–1.49 GB.
 
-Still open: two sessions in one worktree extract into one store, each its own extract;
-and a worktree of a project the store has no graph of gets none, as before.
+Still open: two sessions in one worktree extract into one store, each its own extract,
+when no one daemon serves both (one daemon keeps one App per directory, `Daemon.apps`,
+so its sessions share one); and a worktree of a project the store has no graph of gets
+none, as before.
 
 **One daemon for every session (October 2026).** Each session's server read vlang's
 graph and built its index, about 1.1 GB a session, so a few sessions took several GB
@@ -2232,7 +2249,8 @@ for the same graph. Each server now relays its tool calls to one daemon
 (cmd/mcp/daemon.v), over a Unix socket in the user's cache directory, one line of
 JSON each way: the session's directory, the tool and its arguments, then the text
 and whether it is an error. The first server to find none starts `graphify-mcp
---daemon`, which leaves the client's process session (`setsid`), so that it outlives
+--daemon`, which leaves the client's process session (`setsid`; on Windows, which has
+none, a copy of the binary started as a detached process, `daemon_windows.c.v`), so that it outlives
 the server, and closes the descriptors it got from it, a copy of the client's stdin
 among them. It keeps an App for each session's directory, made on the first call
 from there, and the base graphs they share (`BaseCache`): a graph is indexed once,
@@ -2295,7 +2313,10 @@ The benchmark (bench/compare, Q3) asked for every route from `http.get` to
 
 The graph already has every build's code. `extract_v3` keeps both sides of each
 `$if` (§8), and every file is read, `ssl_d_use_openssl.v` as well as
-`ssl_notd_use_openssl.v`. What it lacks is two things:
+`ssl_notd_use_openssl.v`. What it lacked, before PR 1 and PR 2 below, is two things
+(since then a build is recorded, a `_d_`/`_notd_` file counts as a platform file, and an
+alias is followed in each build's world, `build_worlds`; `platform_variants` itself still
+leaves out methods):
 
 - **Which build a declaration or call belongs to.** Nothing records it. A symbol's
   id is the same in both files (`vlib.net.ssl.SSLConn`), and the index shows one
@@ -2506,7 +2527,8 @@ On vlang, against master:
   each.
 - The index keeps each declaration's build and each call's (`Index.builds`,
   `Index.call_builds`), so the walk doesn't scan the edges. For an id that several
-  files declare, the build is that of any of them.
+  files declare, the build is either of theirs (`either_build`), and none when one copy
+  has none.
 
 On vlang `22b23697e8`, against master:
 
@@ -2562,7 +2584,8 @@ Not changed:
 
 - Only routes up to 10 calls longer than the shortest are found. A longer one, of
   any build, is neither listed nor counted.
-- The benchmark has not been re-run with this.
+- The benchmark had not been re-run with this. It was later (rounds from
+  `2026-10-23-windows-r2` in bench/compare/results, where all 17 Q3 routes are given).
 
 ## 13. V project workflows and dependency context
 
