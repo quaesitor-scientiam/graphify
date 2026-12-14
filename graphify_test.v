@@ -19715,6 +19715,24 @@ fn test_a_local_function_value_keeps_its_name_from_a_const_or_a_type() {
 	assert plain_calls(g, 'plain', 'm') == ['lib.a.Foo.m:inferred']
 }
 
+// `make_gate[Gate]()` before and after a block whose local `make_gate` holds functions: the
+// call after the block is the generic function's again, and it joins the edge of the call
+// before the block, not the edge of the local's call in the block, which is a value call. A
+// value call made twice joins its own edge.
+fn test_a_repeat_call_joins_the_edge_of_its_own_kind_of_call() {
+	g := extract_graph_of({
+		'lib/a/a.v': 'module a\n\npub struct Gate {}\n\nfn make_gate[T]() T {\n\treturn T{}\n}\n\nfn if_prior(b bool) {\n\t_ = make_gate[Gate]()\n\tif b {\n\t\tmake_gate := [fn () Gate {\n\t\t\treturn Gate{}\n\t\t}]\n\t\t_ = make_gate[0]()\n\t}\n\t_ = make_gate[Gate]()\n}\n\nfn for_prior() {\n\t_ = make_gate[Gate]()\n\tfor i in 0 .. 2 {\n\t\tmake_gate := [fn () Gate {\n\t\t\treturn Gate{}\n\t\t}]\n\t\t_ = make_gate[i]()\n\t}\n\t_ = make_gate[Gate]()\n}\n\nfn value_twice(f fn () Gate) {\n\t_ = f()\n\t_ = f()\n}\n'
+	})
+	irows := edge_rows(g, 'lib.a.if_prior', .calls)
+	assert irows == ['lib.a.if_prior|lib.a.make_gate|calls|extracted|[10, 17]|',
+		'lib.a.if_prior|make_gate|calls|undeclared|[15]|'], irows.str()
+	frows := edge_rows(g, 'lib.a.for_prior', .calls)
+	assert frows == ['lib.a.for_prior|lib.a.make_gate|calls|extracted|[21, 28]|',
+		'lib.a.for_prior|make_gate|calls|undeclared|[26]|'], frows.str()
+	vrows := edge_rows(g, 'lib.a.value_twice', .calls)
+	assert vrows == ['lib.a.value_twice|f|calls|undeclared|[32, 33]|'], vrows.str()
+}
+
 fn test_a_held_function_in_one_platforms_file_leaves_the_others_function() {
 	// compiled: V on Windows calls the const and on Linux the function, so the const can't
 	// take the call from the file of neither

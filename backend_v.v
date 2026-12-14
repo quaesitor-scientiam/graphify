@@ -4520,7 +4520,7 @@ fn (mut f V3File) record_call(callee_id flat.NodeId, args []flat.NodeId, ctx V3C
 		f.arg_site(args, ctx)
 	line := f.line_of(f.node(callee_id).pos.offset)
 	if key in seen {
-		add_call_site(mut edges, ctx.from, name, rt, recipe, guards, site, line, build)
+		add_call_site(mut edges, ctx.from, name, rt, recipe, value_call, guards, site, line, build)
 		return
 	}
 	seen[key] = true
@@ -4581,11 +4581,15 @@ fn (f &V3File) type_arg_site(callee_id flat.NodeId) string {
 
 // add_call_site records one more call site of a call that an edge from `from` in this
 // body already records: its line, the build that compiles it, and its argument recipes.
-fn add_call_site(mut edges []Edge, from string, to string, recv_type string, recipe string, guards string, site string, line int, build string) {
+// The edge is the one record_call's key names, so a call of a value (`value_call`, the
+// local `f` in `f()`) joins only a value call's edge, and a call of the function `f`
+// only the function's, though both have the name `f`.
+fn add_call_site(mut edges []Edge, from string, to string, recv_type string, recipe string, value_call bool, guards string, site string, line int, build string) {
 	for i := edges.len - 1; i >= 0 && edges[i].from == from; i-- {
 		e := edges[i]
 		if e.to == to && e.kind == .calls && e.recv_type == recv_type
-			&& e.recv_recipe == recipe && e.guards == guards {
+			&& e.recv_recipe == recipe && (e.provenance == .undeclared) == value_call
+			&& e.guards == guards {
 			edges[i] = Edge{
 				...e
 				arg_sites: e.arg_sites + site + arg_site_end

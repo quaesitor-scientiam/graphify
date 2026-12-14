@@ -1177,13 +1177,15 @@ of 924 call sites and 946 of 946 reference edges V3 answers are correct (95% low
 **Undeclared calls (November 2026).** The 4,839 call edges marked `undeclared` (8,747 sites)
 claim no declaration: one V writes, or a value holding a function. `sample-accuracy.vsh
 -provenance undeclared` asks V3 about them: on the same copy and graph, 154 of the 155 sites V3
-names a declaration for are right (95% 96.44–99.89%). The wrong one is a local's scope: in
-`vlib/v/tests/generics/generic_function_block_local_shadow_test.v`, a `for` body declares a
-local `make_gate` holding functions, and the call `make_gate[Gate]()` after the loop (line 39)
-is marked undeclared, as a call of that local, instead of linking the generic function
-`make_gate` beside it. A local declared in an `if` block in the same file ends with its
-block (line 19 links the function), so the loop body's end looks to be what isn't seen (from
-these two cases; the resolver's scope code was not read). 831 of the
+names a declaration for are right (95% 96.44–99.89%). The wrong one, fixed in December 2026,
+was not a local's scope, as this paragraph first guessed: in
+`vlib/v/tests/generics/generic_function_block_local_shadow_test.v`, `make_gate[Gate]()` is
+called before a `for` whose body declares a local `make_gate` holding functions, and again
+after it (line 39). The local ends with the loop body, so the walk read the call after it as
+the generic function's, but a repeated call joined the latest edge of its name, which was
+the local's value call (`add_call_site` did not compare the kind of call). An `if` block did
+the same with a call before it. A repeated call now joins the edge of its own kind of call;
+on the vlang tree at `b75fac38d4` that moves this one line and nothing else. 831 of the
 1000 sites are calls V3 says nothing about while it answers another name on their line
 (`has` 459, `str` 231, `wait` 95): V3 is silent about some calls that have a declaration too
 (`i.str()` on an int), so these are not measured.
