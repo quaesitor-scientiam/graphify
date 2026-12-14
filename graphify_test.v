@@ -10180,6 +10180,23 @@ fn emit() {
 	assert !calls.any(it.provenance != .undeclared && it.to in ['bare_print', '__malloc'])
 }
 
+// `v.sys_write()` is a method call, and a runtime helper is a function, so the call is never
+// the helper's. On a `T` whose instance is Pen it is Pen's method, as `v.paint()` beside it is,
+// though Brush declares one of each name too; a method whose receiver is unknown keeps the name,
+// as any unresolved call does; and a plain `sys_write()` beside them is still the runtime's.
+fn test_a_method_named_like_a_runtime_helper_is_no_call_of_it() {
+	g := extract_graph_of({
+		'lib/m/m.v': 'module m\n\npub struct Pen {}\n\npub fn (p Pen) sys_write() {}\n\npub fn (p Pen) paint() {}\n\npub struct Brush {}\n\npub fn (b Brush) sys_write() {}\n\npub fn (b Brush) paint() {}\n\nfn helper_two[T](v T) {\n\tv.sys_write()\n}\n\nfn paint_two[T](v T) {\n\tv.paint()\n}\n\nfn unknown(x &Missing) {\n\tx.sys_write()\n}\n\nfn plain() {\n\tsys_write()\n}\n\npub fn run() {\n\thelper_two(Pen{})\n\tpaint_two(Pen{})\n}\n'
+	})
+	assert edge_rows(g, 'lib.m.paint_two', .calls) == ['lib.m.paint_two|lib.m.Pen.paint|calls|inferred|[20]|']
+	hrows := edge_rows(g, 'lib.m.helper_two', .calls)
+	assert hrows == ['lib.m.helper_two|lib.m.Pen.sys_write|calls|inferred|[16]|'], hrows.str()
+	urows := edge_rows(g, 'lib.m.unknown', .calls)
+	assert urows == ['lib.m.unknown|sys_write|calls|extracted|[24]|'], urows.str()
+	prows := edge_rows(g, 'lib.m.plain', .calls)
+	assert prows == ['lib.m.plain|sys_write|calls|undeclared|[28]|'], prows.str()
+}
+
 // `vlibc_read_file(path)` in os: a function only V's bare builtin directories declare
 // (`module builtin` in vlib/builtin/<os>_bare, which the driver adds under -d vlibc or
 // -freestanding), one copy per OS. The call can't say which OS it is built for, so it
