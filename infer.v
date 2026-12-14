@@ -41,6 +41,14 @@ struct Infer {
 	iface_fns    map[string][]string // interface id -> the names of the methods it declares
 	// type aliases by name, for a bare call that converts to one (alias_conversion)
 	alias_by_name map[string][]TypeCand
+	// what host_decls picks a C call's declarations from, so that the call's type is read from
+	// the declarations its edge reaches (c_call_return): the C functions and C type aliases by
+	// name, what each module imports and each import path's modules import, and each C
+	// binding's signatures by '<id>\x00<file>'
+	c_callees   map[string][]TypeCand
+	mod_imports map[string][]string
+	import_next map[string][]string
+	c_sigs      map[string][]string
 mut:
 	memo map[string]InferredType
 	// call_args are the argument recipes of each call site of a generic function, by the caller,
@@ -1012,7 +1020,13 @@ fn (inf &Infer) call_result(e Edge, to string, steps []string, depth int) ?Infer
 		}
 		if res := resolve_qualified_callee(call, inf.by_name, inf.site_of, inf.scope_of) {
 			id = res.id
-			t = inf.returns(id)?
+			// one id that ordinary modules' declarations of a C name share: the call has what its
+			// nearest ones return, as its edge reaches them, not the first declaration's type
+			t = if id.starts_with('C.') && call.to == id {
+				inf.c_call_return(call)?
+			} else {
+				inf.returns(id)?
+			}
 		} else if call.to.starts_with('C.') && call.to.count('.') == 1 {
 			// a C binding whose declarations a program or test file splits into several ids
 			// (disambiguate_ids) names no one function, but V's call has the type they all return
@@ -1667,13 +1681,23 @@ fn (inf &Infer) same_return(ids []string) ?InferredType {
 // and one module is no guarantee they are the same (each program of a `module main` folder
 // declares its own). none for no ids, or on any difference; one id is its own return type.
 fn (inf &Infer) agreed_return(ids []string) ?InferredType {
-	if ids.len == 0 {
+	mut types := []InferredType{}
+	for id in ids {
+		types << inf.returns(id)?
+	}
+	return inf.agreed(types)
+}
+
+// agreed is the type every one of `types` is, by agreed_return's rule: all spelled alike, the
+// spelling a single type name when there are several, and each read in its own file as the same
+// declared type, or none of them as a declared type. none for no types, or on any difference.
+fn (inf &Infer) agreed(types []InferredType) ?InferredType {
+	if types.len == 0 {
 		return none
 	}
-	first := inf.returns(ids[0])?
+	first := types[0]
 	first_decl := inf.declared_type_id(first)
-	for id in ids[1..] {
-		r := inf.returns(id)?
+	for r in types[1..] {
 		if r.text != first.text || inf.declared_type_id(r) != first_decl {
 			return none
 		}
@@ -1682,6 +1706,31 @@ fn (inf &Infer) agreed_return(ids []string) ?InferredType {
 		}
 	}
 	return first
+}
+
+// c_call_return is the type the call `call` of a C function, `C.name(...)`, has: what the
+// declarations its edge reaches return (host_decls, the nearest ones), each read in its own file,
+// when they agree (agreed). none when they disagree, when the program reaches none, or when one of
+// them is no function (a C type alias) or returns nothing.
+fn (inf &Infer) c_call_return(call Edge) ?InferredType {
+	d := host_decls(call, inf.c_callees, inf.site_of, inf.imports_of, inf.mod_imports,
+		inf.import_next)?
+	mut types := []InferredType{}
+	for c in d.decls {
+		sigs := inf.c_sigs[c.id + '\x00' + c.file] or { return none }
+		for sig in sigs {
+			ret := return_type(sig, call.to)
+			if ret == '' {
+				return none
+			}
+			types << InferredType{
+				text: ret
+				mod:  c.mod
+				file: c.file
+			}
+		}
+	}
+	return inf.agreed(types)
 }
 
 // is_single_type_name reports whether a type text is one name and nothing around it (`Foo`,

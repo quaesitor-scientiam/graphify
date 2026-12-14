@@ -214,10 +214,14 @@ program of a `module main` folder reads `Foo` as its own; no split C id on the v
 December 2026 returns one. So `p := C.mmap(...)` in
 vlib/v/util/machosign keeps `p.vbytes(n)` and the `.clone()` calls after it linked, though a
 program (examples/1brc) splits `C.mmap`'s ids.
-Not covered: declarations of one C name in different ordinary modules share one id, and its
-return type is read in the first declaration's module. When `fn C.mk() Foo` is declared in
-modules a and m, each with its own `Foo`, a call in m types its value as a's `Foo` and links
-`a.Foo.go` for `C.mk().go()` (graphify `1a0e5fb` does the same).
+Declarations of one C name in different ordinary modules share one id. Its return type was read
+in the first declaration's module: when `fn C.mk() Foo` was declared in modules a and m, each
+with its own `Foo`, a call in m typed its value as a's `Foo` and linked `a.Foo.go` for
+`C.mk().go()`. Since December 2026 the call has the type its nearest declarations return, each
+read in its own file, the ones its edge reaches (`host_decls`, shared with `host_type_ref`, and
+`c_call_return`, in infer.v), or every one when it sees none of them; when those disagree it has
+none, where it had the first declaration's type before. Split ids keep the rule above:
+all of them must agree. On the vlang tree at `b75fac38d4` no edge changes.
 
 What is left of C is decided, not open (measured October 2026 on the full vlang
 tree, 158,767 symbols). Calls to C names: 5,806, of which 5,798 resolve to a

@@ -1562,6 +1562,8 @@ fn resolve_edges(mut g Graph) {
 		}
 	}
 	mut sig_of := map[string]string{}
+	// c_sigs is each C binding's signatures by id and file: '<id>\x00<file>' -> them
+	mut c_sigs := map[string][]string{}
 	mut fn_names := map[string]string{}
 	mut field_type := map[string]string{}
 	mut alias_of := map[string]string{}
@@ -1594,6 +1596,10 @@ fn resolve_edges(mut g Graph) {
 			}
 			.function, .method {
 				sig_of[s.id] = s.signature
+				// every declaration of a C binding, as several share an id (c_call_return)
+				if s.id.starts_with('C.') {
+					c_sigs[s.id + '\x00' + s.file] << s.signature
+				}
 				fn_names[s.id] = s.name
 				if s.recipe != '' {
 					generics_of[s.id] = s.recipe.split(',')
@@ -1649,7 +1655,28 @@ fn resolve_edges(mut g Graph) {
 			}
 		}
 	}
+	// mod_imports is what a module's files import, its tests apart (each is a program of
+	// its own): a C or JS type is one name for the whole program, so it is seen through
+	// an import in any file of the module (host_type_ref)
+	mut mod_imports := map[string][]string{}
+	for file, imps in imports_of {
+		mod := (scope_of[file] or { FileScope{} }).mod
+		if mod != '' && !is_test_file(file) {
+			for imp in imps {
+				if imp !in mod_imports[mod] {
+					mod_imports[mod] << imp
+				}
+			}
+		}
+	}
+	// what each import path's modules import, for a C or JS name reached through an import of
+	// an import (host_type_ref)
+	import_next := import_next_of(imports_of, mod_imports)
 	mut inf := Infer{
+		c_callees:    c_callees
+		c_sigs:       c_sigs
+		mod_imports:  mod_imports
+		import_next:  import_next
 		by_name:      by_name
 		const_calls:  const_calls
 		fn_values:    fn_values
@@ -1705,23 +1732,6 @@ fn resolve_edges(mut g Graph) {
 		}
 	}
 	mut builds := build_worlds(inf, alias_targets, g.symbols)
-	// mod_imports is what a module's files import, its tests apart (each is a program of
-	// its own): a C or JS type is one name for the whole program, so it is seen through
-	// an import in any file of the module (host_type_ref)
-	mut mod_imports := map[string][]string{}
-	for file, imps in imports_of {
-		mod := (scope_of[file] or { FileScope{} }).mod
-		if mod != '' && !is_test_file(file) {
-			for imp in imps {
-				if imp !in mod_imports[mod] {
-					mod_imports[mod] << imp
-				}
-			}
-		}
-	}
-	// what each import path's modules import, for a C or JS name reached through an import of
-	// an import (host_type_ref)
-	import_next := import_next_of(imports_of, mod_imports)
 	mut resolved := EdgeChunks{}
 	// variants_of maps each platform copy of a function or method to all of its
 	// copies: the same id before the `@file`, in the same module.
@@ -2859,8 +2869,28 @@ struct HostTypeRef {
 // program is it; with none, or several none of which the program reaches
 // (`C.XEvent` declared by modules x.x11 does not import), it is undeclared: `ids`
 // is empty, and the type is in a system header or the JS host, as an unbound C
-// function is. Several ids, or a pick among copies of the name, are inferred.
+// function is. Several ids, or a pick among copies of the name, are inferred. host_decls
+// makes the pick; this keeps the ids of the declarations it picks.
 fn host_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[string]DeclSite, imports_of map[string][]string, mod_imports map[string][]string, import_next map[string][]string) ?HostTypeRef {
+	d := host_decls(e, by_type_name, site_of, imports_of, mod_imports, import_next)?
+	return HostTypeRef{
+		ids:      type_ids(d.decls)
+		inferred: d.inferred
+	}
+}
+
+// HostDecls is the declarations host_decls picks for a C or JS name, each one, where
+// HostTypeRef keeps their ids.
+struct HostDecls {
+	decls    []TypeCand
+	inferred bool
+}
+
+// host_decls is the declarations behind host_type_ref's ids: the nearest declarations
+// of the C or JS name on edge `e`, every one of them (several share an id when ordinary
+// modules declare the name alike), or none of them when it is undeclared. host_type_ref
+// says how they are picked; the type a C call has is read from them (c_call_return).
+fn host_decls(e Edge, by_type_name map[string][]TypeCand, site_of map[string]DeclSite, imports_of map[string][]string, mod_imports map[string][]string, import_next map[string][]string) ?HostDecls {
 	host := e.to.all_before('.')
 	if host !in ['C', 'JS'] || e.to.count('.') != 1 {
 		return none
@@ -2887,8 +2917,8 @@ fn host_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[string]
 		hosts.filter(visible_from(it.mod, site, imports))] {
 		if tier.len > 0 {
 			// (several ids are never unique)
-			return HostTypeRef{
-				ids:      type_ids(tier)
+			return HostDecls{
+				decls:    tier
 				inferred: !unique
 			}
 		}
@@ -2906,14 +2936,15 @@ fn host_type_ref(e Edge, by_type_name map[string][]TypeCand, site_of map[string]
 			}
 		}
 		if tier.len > 0 {
-			return HostTypeRef{
-				ids:      type_ids(tier)
+			return HostDecls{
+				decls:    tier
 				inferred: !unique
 			}
 		}
 	}
-	return HostTypeRef{
-		ids: if unique { [hosts[0].id] } else { []string{} }
+	// the one id in the program: each of its declarations (`hosts` is all of them)
+	return HostDecls{
+		decls: if unique { hosts } else { []TypeCand{} }
 	}
 }
 
