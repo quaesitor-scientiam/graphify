@@ -23021,6 +23021,56 @@ fn test_a_c_call_whose_split_declarations_return_arrays_of_types_alike_has_no_ty
 	assert arows == ['aprog.main|clone|calls|extracted|[4]|'], arows.str()
 }
 
+// The value of a C call has the type its nearest declarations return, each read in its own file,
+// as the call's edge reaches those declarations (host_type_ref). Modules a and m each declare
+// `fn C.mk() Foo` with their own Foo, and the two share the id `C.mk`: m's call is m's Foo, not
+// the Foo of whichever declaration comes first. A module that declares none and sees only m is
+// m's Foo; one that sees both, which disagree, has no type, and `go()` stays the name.
+fn test_a_c_call_has_the_type_its_nearest_declarations_return() {
+	decl := 'pub struct Foo {}\n\npub fn (f Foo) go() {}\n\nfn C.mk() Foo\n\npub fn use() {\n\tC.mk().go()\n}\n'
+	g := extract_graph_of({
+		'vlib/a/a.c.v':     'module a\n\n${decl}'
+		'vlib/m/m.c.v':     'module m\n\n${decl}'
+		'vlib/onlym/o.v':   'module onlym\n\nimport m\n\npub fn use() {\n\t_ = m.Foo{}\n\tC.mk().go()\n}\n'
+		'vlib/both/both.v': 'module both\n\nimport a\nimport m\n\npub fn use() {\n\t_ = a.Foo{}\n\t_ = m.Foo{}\n\tC.mk().go()\n}\n'
+		'vlib/n/n.v':       'module n\n\npub fn use() {\n\tC.mk().go()\n}\n'
+	})
+	assert g.symbols.filter(it.id == 'C.mk').len == 2
+	// a module that sees neither declaration reads them all, as they share the one id, and
+	// they disagree: no type, not the first declaration's
+	nrows := edge_rows(g, 'vlib.n.use', .calls).filter(!it.contains('|C.mk'))
+	assert nrows == ['vlib.n.use|go|calls|extracted|[4]|'], nrows.str()
+	for mod in ['a', 'm'] {
+		rows := edge_rows(g, 'vlib.${mod}.use', .calls).filter(!it.contains('|C.mk'))
+		assert rows == ['vlib.${mod}.use|vlib.${mod}.Foo.go|calls|inferred|[10]|'], '${mod}: ${rows}'
+	}
+	orows := edge_rows(g, 'vlib.onlym.use', .calls).filter(!it.contains('|C.mk'))
+	assert orows == ['vlib.onlym.use|vlib.m.Foo.go|calls|inferred|[7]|'], orows.str()
+	brows := edge_rows(g, 'vlib.both.use', .calls).filter(!it.contains('|C.mk'))
+	assert brows == ['vlib.both.use|go|calls|extracted|[9]|'], brows.str()
+	// where only the type picks the method: m's declaration returns q's Foo, and m sees r's Foo.go
+	// too, so a name match has two; the call is q's, not a's (the first declaration) or none
+	other := 'pub struct Foo {}\n\npub fn (f Foo) go() {}\n'
+	qg := extract_graph_of({
+		'vlib/a/a.c.v': 'module a\n\n${decl}'
+		'vlib/q/q.v':   'module q\n\n${other}'
+		'vlib/r/r.v':   'module r\n\n${other}'
+		'vlib/m/m.c.v': 'module m\n\nimport q\nimport r\n\nfn C.mk() q.Foo\n\npub fn use() {\n\t_ = r.Foo{}\n\tC.mk().go()\n}\n'
+	})
+	qrows := edge_rows(qg, 'vlib.m.use', .calls).filter(!it.contains('|C.mk'))
+	assert qrows == ['vlib.m.use|vlib.q.Foo.go|calls|inferred|[10]|'], qrows.str()
+	// a nearest declaration that returns nothing leaves the call with no type, beside one that
+	// returns m's Foo; z's Foo.go, also imported, keeps the name from matching m's by itself
+	void := extract_graph_of({
+		'vlib/a/a.c.v':     'module a\n\nfn C.mk()\n'
+		'vlib/m/m.c.v':     'module m\n\n${decl}'
+		'vlib/z/z.v':       'module z\n\npub struct Foo {}\n\npub fn (f Foo) go() {}\n'
+		'vlib/both/both.v': 'module both\n\nimport a\nimport m\nimport z\n\npub fn use() {\n\t_ = m.Foo{}\n\t_ = z.Foo{}\n\tC.mk().go()\n}\n'
+	})
+	vrows := edge_rows(void, 'vlib.both.use', .calls).filter(!it.contains('|C.mk'))
+	assert vrows == ['vlib.both.use|go|calls|extracted|[10]|'], vrows.str()
+}
+
 // `Perm.zero()` is V's own method on a @[flag] enum. A file that declares Perm twice, under the
 // branches of a top-level `$if`, flagged in one of them, compiles the call only in the flagged
 // build, so it is V's there, whichever branch comes first
