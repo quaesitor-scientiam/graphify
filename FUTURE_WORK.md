@@ -1203,10 +1203,11 @@ each planted change left the graph byte-identical.
   `fn Maker.make[X](x X) string { return x.draw() }`, called as `T.make(Pen{})` in
   `fn build[T]()` with `build[Maker]()`, leaves `x.draw()` open, where V calls `Pen.draw`.
   `passes_own_params` (generics.v) only takes a method, and a static is recorded as a function.
-- A method call on a type parameter named like a runtime helper is marked undeclared:
-  `fn uniq[T](v T) { v.sys_write() }` with `uniq(Pen{})`, Pen declaring `sys_write`, gives an
-  undeclared `sys_write` instead of `Pen.sys_write`. The runtime-helper rule in `resolve_edges`
-  does not exclude method calls.
+- Fixed in December 2026: a method call on a type parameter named like a runtime helper was
+  marked undeclared: `fn uniq[T](v T) { v.sys_write() }` with `uniq(Pen{})`, Pen declaring
+  `sys_write`, gave an undeclared `sys_write` instead of `Pen.sys_write`. The runtime-helper rule
+  in `resolve_edges` now skips method calls, as a helper is a function or a global called by its
+  bare name; a method call of the name whose receiver is unknown keeps the name. On the vlang tree at `b75fac38d4` no edge changes.
 - A call of a function-valued field of another generic struct stays an unresolved name:
   `o.func()` in `fn (b Box[T]) call_other(o Other[T])`, where `Other[T]` has `func T` and T is a
   function type, is `func` (extracted), while `b.func()` on Box's own field is undeclared.

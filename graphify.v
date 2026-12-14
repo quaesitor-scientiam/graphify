@@ -2101,8 +2101,10 @@ fn resolve_edges(mut g Graph) {
 		}
 		// the runtime helpers V's bare builtin declares in its own source, which the
 		// default build doesn't compile, and the arena hooks it calls through: a call of
-		// one that no program declaration resolves is into the runtime, not the program
-		if e.kind == .calls && e.to in runtime_helpers {
+		// one that no program declaration resolves is into the runtime, not the program. A helper
+		// is a function or a global, the hooks, and either is called by its bare name, so a method
+		// call of the name (`v.sys_write()`) is never one
+		if e.kind == .calls && !e.is_method && e.to in runtime_helpers {
 			resolved.push(Edge{...e, provenance: .undeclared})
 			continue
 		}
