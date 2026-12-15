@@ -121,8 +121,8 @@ fn always() {}
 	}
 }
 
-// assert_import_edges_match_symbols checks the invariant extract_from_ast
-// establishes and every later step must keep: each import symbol has its
+// assert_import_edges_match_symbols checks the invariant extract and
+// extract_implied_imports establish and every later step must keep: each import symbol has its
 // `imports` edge from the module, and each `imports` edge has its import symbol.
 fn assert_import_edges_match_symbols(fr FileResult) {
 	for s in fr.symbols.filter(it.kind == .import_) {
