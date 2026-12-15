@@ -43,8 +43,8 @@ fn module_id(rel string, mod_name string) string {
 }
 
 // import_id is the id of the symbol for module `mod_id` importing `imported`.
-// extract_from_ast builds import symbols with it and reparse_by_declaration
-// matches their edges by it.
+// The V backend's extract gives each written import its symbol with it, and
+// extract_implied_imports each import V adds on its own.
 fn import_id(mod_id string, imported string) string {
 	return '${mod_id}::import::${imported}'
 }

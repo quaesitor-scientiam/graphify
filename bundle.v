@@ -398,8 +398,9 @@ fn count_provenance(idx Index, edges []Edge, kind EdgeKind) ProvCounts {
 			} else if e.kind != .calls && e.to in builtin_type_names {
 				c.builtin++
 			} else if e.kind == .calls && (e.to.starts_with('C.') || e.to.starts_with('JS.')) {
-				// the binding `fn C.foo(...)` is deliberately not a symbol (see
-				// extract_from_ast), and its body is foreign code anyway
+				// no symbol to resolve to: no binding `fn C.foo(...)` the call can see
+				// (a declared one is the symbol `C.foo`, see extract_fn), or a JS
+				// binding, which is never a symbol; its body is foreign code anyway
 				c.external++
 			} else if e.provenance == .undeclared {
 				// a type is undeclared only when it is a C or JS one no
