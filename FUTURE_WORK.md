@@ -202,11 +202,12 @@ or a C type, and the 8 left undeclared name no declaration in the program. Befor
 this, every one of the 5,324 calls was raw.
 Since November 2026 a `C.name(...)` call is linked in `resolve_edges`' own C step, as a
 C type reference is (`host_type_ref`, below): to each of the nearest declarations the
-calling file reaches; when it reaches none, to the name's one id in the program
-(extracted); with several ids (a test file or a program splits them, `disambiguate_ids`)
-or none, it is undeclared. `c_binding_callee` (graphify.v) is left to type inference,
-which wants one sure function: it gives the one id every declaration shares, and none
-when there are several. With several, the call's value still has a type when every
+calling file reaches; when it reaches none, to the name's one id in the program,
+other test files' aside (extracted); with several ids (a `module main` file or two test files
+split them, `disambiguate_ids`) or none, it is undeclared. `c_binding_callee`
+(graphify.v) is left to type inference, which wants one sure function: it gives the one id
+every declaration shares, and none when there are several. With several, the call's value
+still has a type when every
 declaration returns the same one (`agreed_return`, infer.v): the same spelling, a single type
 name, read by each declaration's file as the same declared type. A spelling that is no single
 type name (`[]Foo`, `map[string]Foo`, `Box[Foo]`, `fn () Foo`) gives the call no type, as each
