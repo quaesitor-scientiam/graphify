@@ -250,9 +250,9 @@ fn with_every_match_branch(src string) string {
 // A candidate is a directory holding .v files. The importing file's own directory
 // counts only when it declares the module imported: an external test, `module main`
 // in vlib/v/tests/private_mutability, imports `private_mutability` from beside it,
-// but `import mcp` in cmd/mcp/main.v, a `module main` program, is vlib's mcp. The
-// name is the module's path
-// below `vlib` (`v.tests.geometry`, and `os` for vlib/os), or below the tree's
+// but `import mcp` in a `module main` program in a directory `mcp` is vlib's mcp
+// (since vlang db2faff8fa V refuses to build such a program). The name is the
+// module's path below `vlib` (`v.tests.geometry`, and `os` for vlib/os), or below the tree's
 // root elsewhere. A module found nowhere, such as the standard library of a
 // project that doesn't include it, stays as written, unless the library is read
 // too and it is an alias directory there (library_import).

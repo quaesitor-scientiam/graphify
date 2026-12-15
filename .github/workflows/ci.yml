@@ -52,7 +52,7 @@ jobs:
         run: v -prod -o bin/graphify-hook build cmd/hooks/graphify_hook.vsh
 
       - name: Build MCP server
-        run: v -prod -o bin/graphify-mcp cmd/mcp
+        run: v -prod -o bin/graphify-mcp cmd/mcp_server
 
       # Real end-to-end proof this platform's build actually works, not
       # just that it compiles — extracts graphify's own source.
@@ -233,7 +233,7 @@ jobs:
       # with its client, and the daemon goes away once its binary is rebuilt. On
       # Windows it runs from a copy of the binary, started detached.
       - name: Build MCP server
-        run: v -o bin/graphify-mcp cmd/mcp
+        run: v -o bin/graphify-mcp cmd/mcp_server
 
       - name: Daemon end to end (Windows)
         if: runner.os == 'Windows'

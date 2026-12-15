@@ -483,7 +483,7 @@ println(g.query('auth flow', 2000, false))
 
 ## MCP server (for Claude Code and Codex)
 
-`cmd/mcp` is an MCP server over stdio, on V's `mcp` module, that loads a persisted
+`cmd/mcp_server` is an MCP server over stdio, on V's `mcp` module, that loads a persisted
 `graph.json` and exposes graph traversal as tools, so the model queries
 the graph instead of reading source files. It reloads the graph when an
 extract replaces `graph.json`, so re-extracting needs no client restart. The
@@ -534,7 +534,7 @@ globals); graphify's own builds need nothing extra.
 ```
 v -prod -o bin/graphify         cmd/cli     # extract, query, etc.
 v -prod -o bin/graphify-hook    build cmd/hooks/graphify_hook.vsh   # Claude Code hook, see below
-v -prod -o bin/graphify-mcp     cmd/mcp
+v -prod -o bin/graphify-mcp     cmd/mcp_server
 bin/graphify extract .                 # produce graphify-out/graph.json first
 ```
 
@@ -670,7 +670,7 @@ machine, is compared by commit only. Uncommitted edits aren't reported. Smoke-te
 client with:
 
 ```
-cat cmd/mcp/test_session.jsonl | bin/graphify-mcp /path/to/graph_data/vlang/graph.json
+cat cmd/mcp_server/test_session.jsonl | bin/graphify-mcp /path/to/graph_data/vlang/graph.json
 ```
 
 ## Operational scripts

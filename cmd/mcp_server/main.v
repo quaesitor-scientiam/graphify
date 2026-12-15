@@ -5,7 +5,10 @@ module main
 // graph.json once and exposes graph traversal as tools, so the model queries
 // the graph instead of re-reading source files.
 //
-//   v run cmd/mcp [graphify-out/graph.json] [source-dir] [--projects <dir>]
+//   v run cmd/mcp_server [graphify-out/graph.json] [source-dir] [--projects <dir>]
+//
+// The directory is not named `mcp`: V would then take `import mcp` below for this
+// directory rather than vlib's module (since vlang db2faff8fa), and refuse to build it.
 //
 // Tools: query_graph, get_node, get_neighbors, shortest_path, get_body, overview.
 //
