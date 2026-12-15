@@ -5240,7 +5240,7 @@ fn test_imports_resolve_to_the_module_they_mean_in_the_tree() {
 	assert 'import os' in app, app.str()
 	assert 'call examples.app.widgets.draw' in app, app.str()
 	// a program in a directory named like a module it imports, which it doesn't
-	// declare, doesn't import itself: cmd/mcp's `import mcp` is the library's (here,
+	// declare, doesn't import itself: `import mcp` in cmd/mcp is the library's (here,
 	// as written)
 	mcp := imports('cmd/mcp/main.v')
 	assert 'import mcp' in mcp, mcp.str()
@@ -14642,6 +14642,22 @@ fn test_the_updater_keys_the_parse_cache_on_what_is_compiled_in() {
 	os.write_file(os.join_path(dir, 'README.md'), 'changed') or { panic(err) }
 	os.write_file(os.join_path(dir, 'extra_test.v'), 'module graphify\n') or { panic(err) }
 	assert key() == first
+}
+
+// test_the_updater_builds_what_is_there checks that each `cmd/` path the updater builds a
+// binary from is in the checkout: without the MCP server's or the hook's, a run only logs
+// a warning and leaves the old binary in place.
+fn test_the_updater_builds_what_is_there() {
+	script := os.read_file(os.join_path(@DIR, 'bin', 'update-vlang-graph.vsh')) or { panic(err) }
+	mut paths := map[string]bool{}
+	for part in script.split("'cmd/")[1..] {
+		paths['cmd/' + part.all_before("'")] = true
+	}
+	// the CLI, the MCP server and the hook
+	assert paths.len == 3, paths.keys().str()
+	for path in paths.keys() {
+		assert os.exists(os.join_path(@DIR, path)), path
+	}
 }
 
 // parse_key is the build's key when it has one; this test binary has none, so it is the

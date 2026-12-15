@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end check of graphify-mcp's daemon (cmd/mcp/daemon.v) on this OS.
+"""End-to-end check of graphify-mcp's daemon (cmd/mcp_server/daemon.v) on this OS.
 
     python3 daemon_smoke.py <graphify-mcp> <graph.json> <symbol>
 

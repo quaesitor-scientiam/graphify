@@ -775,7 +775,7 @@ fn rebuild_if_stale(log_path string, root string, exe string) !bool {
 	mut builds := [Build{exe, true, cli_args}, Build{extractor, true, extractor_args}]
 	mcp := os.join_path(root, 'bin', 'graphify-mcp' + ext)
 	if os.exists(mcp) {
-		builds << Build{mcp, true, ['cmd/mcp']}
+		builds << Build{mcp, true, ['cmd/mcp_server']}
 	}
 	hook := os.join_path(root, 'bin', 'graphify-hook' + ext)
 	if os.exists(hook) {

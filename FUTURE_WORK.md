@@ -1546,7 +1546,7 @@ replaced by a stub that keeps its public functions (`extract_v_file`,
 `extract_v_text` and their `_result` forms, plus the frontend-free helpers
 `module_id`, `import_id`, `strip_generic_args`, `is_generic_param`) and
 returns no symbols, every other file compiles under plain V3 (vlang
-`abcebfc16d`) without a change: `cmd/cli`, `cmd/mcp` and the hook script all
+`abcebfc16d`) without a change: `cmd/cli`, `cmd/mcp_server` and the hook script all
 build. Of the 104 tests, the 61 that do not extract source pass; the other 43
 fail only because the stub extracts nothing. On the real vlang graph, the
 V3-built CLI gives byte-identical output to the V1-built one for `overview`,
@@ -1881,7 +1881,7 @@ compile; 84 are still shown from such a file, having no copy for macOS.
 
 ## 9. Building inside a git worktree compiles the main checkout (fixed, October 2026)
 
-`cmd/cli`, `cmd/mcp`, and `cmd/hooks/graphify_hook.vsh` all `import graphify`.
+`cmd/cli`, `cmd/mcp_server`, and `cmd/hooks/graphify_hook.vsh` all `import graphify`.
 V3 looks for an imported module beside the importing file, then at the
 project root (the nearest `v.mod`), then in vlib and `~/.vmodules`, and last
 in each directory above the importer (`resolve_ancestor_module_path` in
@@ -2118,7 +2118,7 @@ user's own checkouts.
 
 ### What was built, and measured
 
-As designed (layer.v, `--projects` in cmd/mcp, `projects` in update-vlang-graph.vsh).
+As designed (layer.v, `--projects` in cmd/mcp_server, `projects` in update-vlang-graph.vsh).
 vlib's tests stay out with the rest of the tree's tests: a `_test.v` file, a platform's
 `_test.c.v`, and the `tests`, `slow_tests`, `compiler_tests` and `testdata`
 directories. Before that, gg's module symbol was shown from
@@ -2220,7 +2220,7 @@ declares `roots`, and its answer to `roots/list` is the session's directory,
 `file:///…/.claude/worktrees/<name>`. The server now asks after the handshake, and
 again on `notifications/roots/list_changed`, when the client declared roots, and on an
 answer that names another directory chooses the project and worktree again from it
-(`session_dir`, in cmd/mcp/main.v); the next tool call serves what that chose, reading
+(`session_dir`, in cmd/mcp_server/main.v); the next tool call serves what that chose, reading
 the base again only when it is another graph.json. A client without roots keeps the
 working directory, as before.
 
@@ -2253,7 +2253,7 @@ none, as before.
 **One daemon for every session (October 2026).** Each session's server read vlang's
 graph and built its index, about 1.1 GB a session, so a few sessions took several GB
 for the same graph. Each server now relays its tool calls to one daemon
-(cmd/mcp/daemon.v), over a Unix socket in the user's cache directory, one line of
+(cmd/mcp_server/daemon.v), over a Unix socket in the user's cache directory, one line of
 JSON each way: the session's directory, the tool and its arguments, then the text
 and whether it is an error. The first server to find none starts `graphify-mcp
 --daemon`, which leaves the client's process session (`setsid`; on Windows, which has
