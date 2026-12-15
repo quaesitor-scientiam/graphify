@@ -1786,9 +1786,9 @@ fn resolve_edges(mut g Graph) {
 			// a call of a C function, or a conversion to a C type alias: C has one namespace, so
 			// its nearest declarations are the ones, as a C type's are (host_type_ref), and the
 			// call reaches each of them. When the program reaches none, the name's one id in the
-			// program is the call's (extracted; declarations of ordinary modules share one); with
-			// several ids (a test file or a program splits them, disambiguate_ids), or none, the
-			// call is undeclared
+			// program, other test files' aside, is the call's (extracted; declarations of ordinary
+			// modules share one); with several ids (a `module main` file or two test files split
+			// them, disambiguate_ids), or none, the call is undeclared
 			if !e.is_method && e.to.starts_with('C.') && e.to.all_after('C.') in c_callees {
 				if r := host_type_ref(e, c_callees, site_of, imports_of, mod_imports, import_next) {
 					// a `C.` id is never unaddressable (C has one namespace, see above), so each
@@ -2710,9 +2710,9 @@ fn resolve_qualified_callee(e Edge, by_name map[string][]CallCand, site_of map[s
 // function: resolve_edges links a C call in its own C step first (host_type_ref).
 fn c_binding_callee(e Edge, by_name map[string][]CallCand) ?CallResolution {
 	cands := by_name[e.to] or { return none }
-	// declarations of one C name share an id unless a program or test file among them split it
-	// per file (disambiguate_ids); then which one a call reaches is resolve_edges' pick (see its
-	// C step), and none of them is the call's here
+	// declarations of one C name share an id unless a `module main` file or two test files
+	// among them split it per file (disambiguate_ids); then which one a call reaches is
+	// resolve_edges' pick (see its C step), and none of them is the call's here
 	return CallResolution{
 		id:       only_id(cands) or { return none }
 		inferred: false

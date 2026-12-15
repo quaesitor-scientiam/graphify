@@ -1028,9 +1028,9 @@ fn (inf &Infer) call_result(e Edge, to string, steps []string, depth int) ?Infer
 				inf.returns(id)?
 			}
 		} else if call.to.starts_with('C.') && call.to.count('.') == 1 {
-			// a C binding whose declarations a program or test file splits into several ids
-			// (disambiguate_ids) names no one function, but V's call has the type they all return
-			// when that type is one name every declaration reads alike (agreed_return)
+			// a C binding whose declarations a `module main` file or two test files split into
+			// several ids (disambiguate_ids) names no one function, but V's call has the type they
+			// all return when that type is one name every declaration reads alike (agreed_return)
 			mut ids := []string{}
 			for c in inf.by_name[call.to] or { []CallCand{} } {
 				if c.id !in ids {
