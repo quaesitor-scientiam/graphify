@@ -4,14 +4,16 @@ on:
   push:
   pull_request:
 
-# The vlang commit every job builds V from, when V's newest one is broken: empty
-# takes the newest. Set to one while V's newest crashes its own build, and emptied
-# again once a later commit builds. VC_PIN is the vc snapshot generated from that
-# commit, which every OS builds V from: makev.bat and `make` otherwise take vc's
-# HEAD. Set and emptied together with VLANG_PIN.
+# The vlang commit every job builds V from, so that a V commit that does not build
+# fails none of our runs; empty takes V's newest. VC_PIN is the vc snapshot generated
+# from that commit (vc's commit message names it), which every OS builds V from:
+# makev.bat and `make` otherwise take vc's HEAD. Moved or emptied together.
+# VTEST_TIMEOUT: `v test` stops a test file after 300 s unless told otherwise, and
+# main_test.v has taken longer than that on a slow machine.
 env:
-  VLANG_PIN: 67011350d000d86c3fc2a925b505c590dbfdea88
-  VC_PIN: 63a7de2aaa48271b71ca8b306fe06d7cc6c3a372
+  VLANG_PIN: 0f468ecfe77f0fe6a933d49f5f1d38a43b4da2be
+  VC_PIN: 64d58141a332dae2fc35117b5a24e36771f65066
+  VTEST_TIMEOUT: 900
 
 jobs:
   build-and-smoke-test:
@@ -169,10 +171,9 @@ jobs:
           git checkout -q FETCH_HEAD
 
       # `make` pulls vc's HEAD, generated from V's newest source, not from VLANG_PIN:
-      # vc 494a12fb did not compile (redefinition of pollfd), and c29e30fc includes
-      # vlib/os/fd_poll.h, which VLANG_PIN lacks. Give it the snapshot generated from
-      # VLANG_PIN: TCC and legacy are fetched as before, then `local=1` builds from
-      # that vc instead of pulling it.
+      # it may not compile (vc 494a12fb did not), or include a file of vlib that
+      # VLANG_PIN lacks. Give it the snapshot generated from VLANG_PIN: TCC and legacy
+      # are fetched as before, then `local=1` builds from that vc instead of pulling it.
       - name: Build V
         if: runner.os != 'Windows'
         working-directory: ${{ runner.temp }}/v
@@ -183,9 +184,8 @@ jobs:
           make local=1
           sudo ./v symlink
 
-      # makev.bat clones vc, V's C bootstrap snapshot, from its HEAD. The newest
-      # snapshot is generated from V's newest source, which TCC rejects on Windows
-      # (vlang/v #30991), so clone the one generated from VLANG_PIN instead. makev
+      # makev.bat clones vc, V's C bootstrap snapshot, from its HEAD, for which the
+      # same holds as in Build V: clone the one generated from VLANG_PIN instead. makev
       # clones into a folder named vc, so the clone has to be named that.
       - name: Fetch the vc snapshot for the pinned V (Windows)
         if: runner.os == 'Windows'
@@ -201,7 +201,12 @@ jobs:
           VC_GIT: ${{ runner.temp }}\vc-pin\vc
         run: ./makev.bat && ./v symlink
 
+      # VJOBS=1, here and with -prealloc: one test file at a time. `v test` otherwise
+      # runs both at once, and tests that race a read against an extract then get too
+      # little of the CPU. graphify's own workers don't read it (runtime.nr_cpus).
       - name: Run tests
+        env:
+          VJOBS: 1
         run: v test .
 
       # -prealloc frees only whole arenas (graphify.v), and prealloc_no_recycle unmaps
@@ -211,6 +216,8 @@ jobs:
       - name: Run tests with -prealloc (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          VJOBS: 1
         run: |
           v -prealloc test .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -220,6 +227,8 @@ jobs:
       - name: Run tests with -prealloc
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          VJOBS: 1
         run: |
           v -prealloc test .
           v -prealloc -d prealloc_no_recycle test .
