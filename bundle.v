@@ -385,24 +385,26 @@ const builtin_type_names = ['bool', 'i8', 'i16', 'int', 'i32', 'i64', 'i128', 'u
 // was resolved. provenance only means something once `to` is a real symbol
 // id — an edge resolve_edges never pinned down keeps the zero-value
 // `extracted` it was never actually given, so resolution is checked first or
-// an unresolved edge would read as unearned confidence.
+// an unresolved edge would read as unearned confidence. An undeclared edge resolved to
+// nothing even when a symbol has its name as id: `C.foo` bound only in a test file that
+// the call is not in.
 fn count_provenance(idx Index, edges []Edge, kind EdgeKind) ProvCounts {
 	mut c := ProvCounts{}
 	for e in edges {
 		if e.kind != kind {
 			continue
 		}
-		if e.to !in idx.by_id {
+		if e.provenance == .undeclared || e.to !in idx.by_id {
 			if e.to in idx.lib_by_id {
 				c.library++
 			} else if e.kind != .calls && e.to in builtin_type_names {
 				c.builtin++
 			} else if e.kind == .calls && (e.to.starts_with('C.') || e.to.starts_with('JS.')) {
-				// no symbol to resolve to: a C function that neither the program nor the
-				// library modules it imports bind, or one bound under several ids of
-				// which host_type_ref picks none for the call (a binding is the symbol
-				// `C.foo`, see extract_fn), or a JS function, whose binding is never a
-				// symbol; its body is foreign code anyway
+				// no symbol the call resolves to: a C function that neither the program nor
+				// the library modules it imports bind, or that only another test file
+				// binds, or one bound under several ids of which host_type_ref picks none
+				// for the call (a binding is the symbol `C.foo`, see extract_fn), or a JS
+				// function, whose binding is never a symbol; its body is foreign code anyway
 				c.external++
 			} else if e.provenance == .undeclared {
 				// a type is undeclared only when it is a C or JS one no

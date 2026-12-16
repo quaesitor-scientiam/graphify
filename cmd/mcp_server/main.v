@@ -7,8 +7,8 @@ module main
 //
 //   v run cmd/mcp_server [graphify-out/graph.json] [source-dir] [--projects <dir>]
 //
-// The directory is not named `mcp`: V would then take `import mcp` below for this
-// directory rather than vlib's module (since vlang db2faff8fa), and refuse to build it.
+// The directory is not named `mcp`, like the module it imports, so that `import mcp`
+// below can only mean vlib's.
 //
 // Tools: query_graph, get_node, get_neighbors, shortest_path, get_body, overview.
 //

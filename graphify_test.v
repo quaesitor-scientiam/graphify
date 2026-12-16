@@ -3923,6 +3923,31 @@ fn test_report_counts_builtin_type_references_apart_from_unresolved() {
 	assert r.contains('- calls: extracted 0, inferred 0, external 2, unresolved 1')
 }
 
+fn test_report_counts_a_c_name_only_another_test_file_declares_as_external() {
+	// the one `fn C.only` is in b_test.v, which z.v is not built with: z's call is undeclared,
+	// though a symbol has its id
+	g := graph_of({
+		'b/b_test.v': 'module b
+
+fn C.only(x int) int
+
+fn test_b() {
+	C.only(1)
+}
+'
+		'z/z.v':      'module z
+
+fn call() {
+	C.only(2)
+}
+'
+	})
+	assert g.symbols.any(it.id == 'C.only'), g.symbols.map(it.id).str()
+	assert g.edges.any(it.from == 'z.call' && it.to == 'C.only' && it.provenance == .undeclared)
+	r := g.report()
+	assert r.contains('- calls: extracted 1, inferred 0, external 1, unresolved 0'), r
+}
+
 fn test_report_counts_v3_primitives_and_undeclared_host_types_apart_from_unresolved() {
 	// V3 has 128-bit integers, which no file declares, and a `C.` or `JS.` type
 	// that nothing in the program declares (resolve_edges marks it undeclared) is
@@ -14644,19 +14669,52 @@ fn test_the_updater_keys_the_parse_cache_on_what_is_compiled_in() {
 	assert key() == first
 }
 
-// test_the_updater_builds_what_is_there checks that each `cmd/` path the updater builds a
-// binary from is in the checkout: without the MCP server's or the hook's, a run only logs
-// a warning and leaves the old binary in place.
+// test_the_updater_builds_what_is_there checks that each path in the checkout the updater
+// builds a binary from is there: without the MCP server's, the hook's or the updater's own, a
+// run only logs a warning and leaves the old binary in place.
 fn test_the_updater_builds_what_is_there() {
 	script := os.read_file(os.join_path(@DIR, 'bin', 'update-vlang-graph.vsh')) or { panic(err) }
 	mut paths := map[string]bool{}
-	for part in script.split("'cmd/")[1..] {
-		paths['cmd/' + part.all_before("'")] = true
+	for line in script.split_into_lines() {
+		if line.trim_space().starts_with('//') {
+			continue
+		}
+		for dir in ['cmd/', 'bin/'] {
+			for part in line.split("'" + dir)[1..] {
+				paths[dir + part.all_before("'")] = true
+			}
+		}
 	}
-	// the CLI, the MCP server and the hook
-	assert paths.len == 3, paths.keys().str()
+	// the CLI, the MCP server, the hook and the updater itself
+	assert paths.len == 4, paths.keys().str()
 	for path in paths.keys() {
-		assert os.exists(os.join_path(@DIR, path)), path
+		assert os.is_file(os.join_path(@DIR, path)) || has_v_file(os.join_path(@DIR, path)), path
+	}
+}
+
+// has_v_file reports whether the directory `dir` holds a .v file.
+fn has_v_file(dir string) bool {
+	return (os.ls(dir) or { []string{} }).any(it.ends_with('.v'))
+}
+
+// test_no_directory_in_cmd_is_named_like_a_module_a_program_there_imports checks that no
+// `import` in cmd/ can mean a directory of cmd/: some versions of V took `import mcp` in
+// cmd/mcp for that directory rather than vlib's module, and refused to build the MCP server.
+fn test_no_directory_in_cmd_is_named_like_a_module_a_program_there_imports() {
+	cmd := os.join_path(@DIR, 'cmd')
+	mut mods := map[string]string{}
+	mut files := os.walk_ext(cmd, '.v')
+	files << os.walk_ext(cmd, '.vsh')
+	for file in files {
+		for line in os.read_lines(file) or { panic(err) } {
+			if line.starts_with('import ') {
+				mods[line['import '.len..].trim_space().all_before(' ')] = file
+			}
+		}
+	}
+	assert 'mcp' in mods, mods.keys().str()
+	for mod, file in mods {
+		assert !os.exists(os.join_path(cmd, mod.replace('.', os.path_separator))), '${file} imports ${mod}'
 	}
 }
 
