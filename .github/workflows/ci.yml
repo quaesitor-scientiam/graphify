@@ -201,7 +201,12 @@ jobs:
           VC_GIT: ${{ runner.temp }}\vc-pin\vc
         run: ./makev.bat && ./v symlink
 
+      # VJOBS=1, here and with -prealloc: one test file at a time. `v test` otherwise
+      # runs both at once, and tests that race a read against an extract then get too
+      # little of the CPU. graphify's own workers don't read it (runtime.nr_cpus).
       - name: Run tests
+        env:
+          VJOBS: 1
         run: v test .
 
       # -prealloc frees only whole arenas (graphify.v), and prealloc_no_recycle unmaps
@@ -211,6 +216,8 @@ jobs:
       - name: Run tests with -prealloc (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          VJOBS: 1
         run: |
           v -prealloc test .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -220,6 +227,8 @@ jobs:
       - name: Run tests with -prealloc
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          VJOBS: 1
         run: |
           v -prealloc test .
           v -prealloc -d prealloc_no_recycle test .
