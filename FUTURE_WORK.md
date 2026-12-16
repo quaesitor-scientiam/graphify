@@ -1547,8 +1547,8 @@ replaced by a stub that keeps its public functions (`extract_v_file`,
 `extract_v_text` and their `_result` forms, plus the frontend-free helpers
 `module_id`, `import_id`, `strip_generic_args`, `is_generic_param`) and
 returns no symbols, every other file compiles under plain V3 (vlang
-`abcebfc16d`) without a change: `cmd/cli`, `cmd/mcp_server` and the hook script all
-build. Of the 104 tests, the 61 that do not extract source pass; the other 43
+`abcebfc16d`) without a change: `cmd/cli`, `cmd/mcp` (now `cmd/mcp_server`) and the hook
+script all build. Of the 104 tests, the 61 that do not extract source pass; the other 43
 fail only because the stub extracts nothing. On the real vlang graph, the
 V3-built CLI gives byte-identical output to the V1-built one for `overview`,
 `explain`, `query`, `path` and `diff`, and with `-prod` loads and summarizes
