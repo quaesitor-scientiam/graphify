@@ -94,6 +94,101 @@ fn test_the_daemon_is_named_after_what_it_serves() {
 	assert daemon_name(a).starts_with('mcp-') && daemon_name(a).len == 20
 }
 
+// With no directory to make its socket in, there is no daemon to connect to: none, not a
+// null connection that looks like one.
+fn test_a_daemon_that_cannot_be_reached_is_none() {
+	old := os.getenv('GRAPHIFY_DAEMON_DIR')
+	defer {
+		os.setenv('GRAPHIFY_DAEMON_DIR', old, true)
+	}
+	dir := daemon_files_dir('none')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	// a regular file where a directory is wanted: the directory cannot be made under it
+	blocker := os.join_path(dir, 'file')
+	os.write_file(blocker, 'x') or { panic(err) }
+	os.setenv('GRAPHIFY_DAEMON_DIR', os.join_path(blocker, 'sub'), true)
+	cfg := Config{
+		graph_path: '/g/vlang/graph.json'
+	}
+	if conn := connect_daemon(cfg) {
+		_ = conn
+		assert false, 'a daemon was connected to under a regular file'
+	}
+	assert !os.exists(os.join_path(blocker, 'sub'))
+}
+
+// With a directory and no daemon in it, one is to be started: under test that fails
+// (start_daemon), and there is none, not a test binary run again as a daemon.
+fn test_a_daemon_that_cannot_be_started_is_none() {
+	old := os.getenv('GRAPHIFY_DAEMON_DIR')
+	defer {
+		os.setenv('GRAPHIFY_DAEMON_DIR', old, true)
+	}
+	dir := daemon_files_dir('nostart')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.setenv('GRAPHIFY_DAEMON_DIR', dir, true)
+	cfg := Config{
+		graph_path: '/g/vlang/graph.json'
+	}
+	if conn := connect_daemon(cfg) {
+		_ = conn
+		assert false, 'a daemon was connected to where none was started'
+	}
+	assert !os.exists(os.join_path(dir, daemon_name(cfg) + '.sock'))
+}
+
+// A daemon that went away is connected to again, once: the answer is the one the second
+// connection gets, from the daemon that is there now, and the session keeps that
+// connection. Here a fake daemon at the socket's path drops the first connection and
+// answers on the second.
+fn test_a_session_whose_daemon_went_away_asks_the_one_that_is_there_now() {
+	old := os.getenv('GRAPHIFY_DAEMON_DIR')
+	defer {
+		os.setenv('GRAPHIFY_DAEMON_DIR', old, true)
+	}
+	dir := daemon_files_dir('redial')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.setenv('GRAPHIFY_DAEMON_DIR', dir, true)
+	cfg := Config{
+		graph_path: '/g/vlang/graph.json'
+	}
+	socket := os.join_path(dir, daemon_name(cfg) + '.sock')
+	mut listener := unix.listen_stream(socket) or { panic(err) }
+	defer {
+		listener.close() or {}
+	}
+	listener.set_accept_timeout(10 * time.second)
+	fake := spawn fn [mut listener] () bool {
+		mut gone := listener.accept() or { return false }
+		gone.close() or {}
+		mut conn := listener.accept() or { return false }
+		conn.set_read_timeout(10 * time.second)
+		mut pending := []u8{}
+		read_line(mut conn, mut pending) or { return false }
+		conn.write_string('{"text":"from the second daemon","is_error":false}\n') or {
+			return false
+		}
+		conn.close() or {}
+		return true
+	}()
+	mut s := &Session{
+		cfg:  cfg
+		here: dir
+	}
+	s.remote = unix.connect_stream(socket) or { panic(err) }
+	text, is_error := s.answer('get_body', '{"node":"helper"}')
+	served := fake.wait()
+	assert served, 'the fake daemon did not get two connections and one request'
+	assert !is_error && text == 'from the second daemon', text
+	assert !isnil(s.remote)
+}
+
 // a directory of daemon files for the tests below, with a path short enough for a Unix
 // socket's: under /tmp, since the temporary directory on macOS is too long for one
 fn daemon_files_dir(label string) string {
@@ -854,6 +949,7 @@ fn build_cli() string {
 
 fn testsuite_end() {
 	os.rmdir_all(os.join_path(os.temp_dir(), 'gf folder cli ${os.getpid()}')) or {}
+	os.rmdir_all(os.join_path(os.temp_dir(), 'gf stdio server ${os.getpid()}')) or {}
 }
 
 fn test_a_folder_is_one_full_local_path() {
@@ -1106,6 +1202,8 @@ fn test_a_server_without_a_daemon_answers_for_a_folder() {
 		own, _ := s.answer('get_body', '{"node":"helper"}')
 		assert own.contains('from_main') && !own.contains('(folder:'), own
 		assert s.here == fx.main && s.folders.apps.len == 1
+		// the base graphs it reads are the ones the session keeps
+		assert voidptr(s.folders.bases) == voidptr(s.bases)
 		kept := voidptr(s.folders)
 		s.answer('get_body', body_args(fx.wt))
 		assert voidptr(s.folders) == kept
@@ -1259,4 +1357,410 @@ fn test_every_tool_takes_a_folder_and_requires_none() {
 			assert required == ['a', 'b']
 		}
 	}
+}
+
+// A session whose daemon went away, and which finds none to connect to, reads the graphs
+// itself: from then on it asks no daemon, and keeps the App it made for the next calls.
+fn test_a_session_whose_daemon_is_gone_reads_the_graphs_itself() {
+	fx := folder_fixture('gone daemon')
+	old := os.getenv('GRAPHIFY_DAEMON_DIR')
+	defer {
+		os.setenv('GRAPHIFY_DAEMON_DIR', old, true)
+		os.rmdir_all(fx.dir) or {}
+	}
+	dir := daemon_files_dir('gone2')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.setenv('GRAPHIFY_DAEMON_DIR', dir, true)
+	cfg := fx.cfg
+	socket := os.join_path(dir, daemon_name(cfg) + '.sock')
+	mut listener := unix.listen_stream(socket) or { panic(err) }
+	listener.set_accept_timeout(10 * time.second)
+	// takes the session's first connection, stops listening, and only then drops it, so
+	// that the session finds nothing listening when it looks again
+	fake := spawn fn [mut listener] () bool {
+		mut conn := listener.accept() or { return false }
+		listener.close() or {}
+		conn.close() or {}
+		return true
+	}()
+	mut s := &Session{
+		cfg:  cfg
+		here: fx.main
+	}
+	s.remote = unix.connect_stream(socket) or { panic(err) }
+	text, is_error := s.answer('get_body', '{"node":"helper"}')
+	dropped := fake.wait()
+	assert dropped
+	assert !is_error && text.contains('from_main'), text
+	assert isnil(s.remote)
+	assert !isnil(s.app)
+	// the next call is answered from the same App, and counts as a use of it
+	kept := voidptr(s.app)
+	s.app.used_at = 0
+	again, bad := s.answer('get_body', '{"node":"helper"}')
+	assert !bad && again.contains('from_main'), again
+	assert voidptr(s.app) == kept
+	assert s.app.used_at > 0
+}
+
+// build_server builds this server's own binary once, for the tests that start it as a
+// client does: with its arguments, and its requests on its stdin.
+fn build_server() string {
+	dir := os.join_path(os.temp_dir(), 'gf stdio server ${os.getpid()}')
+	os.mkdir_all(dir) or { panic(err) }
+	exe := os.join_path(dir, 'graphify-mcp') + $if windows { '.exe' } $else { '' }
+	if !os.exists(exe) {
+		res := os.exec([@VEXE, '-o', exe, @DIR])
+		assert res.exit_code == 0, res.output
+	}
+	return exe
+}
+
+const stdio_initialize = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}'
+const stdio_initialized = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+const stdio_tools = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+
+fn stdio_call(id int, name string, arguments string) string {
+	return '{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":"${name}","arguments":${arguments}}}'
+}
+
+// stdio_run starts `exe` with `args` in `cwd`, as a client does, with the daemon off and
+// every folder it would write to in `scratch`; sends it `requests`, one line each, and
+// closes its stdin. It returns the replies by their id, and the server's whole output.
+fn stdio_run(exe string, args []string, cwd string, scratch string, requests []string) (map[int]json2.Any, string) {
+	return stdio_run_with(exe, args, cwd, scratch, requests, false)
+}
+
+// stdio_run_with is stdio_run, with the daemon on when `daemon` is set.
+fn stdio_run_with(exe string, args []string, cwd string, scratch string, requests []string, daemon bool) (map[int]json2.Any, string) {
+	vars := {
+		'GRAPHIFY_MCP_DAEMON':      if daemon { '' } else { '0' }
+		'GRAPHIFY_DAEMON_DIR':      os.join_path(scratch, 'daemon')
+		'GRAPHIFY_DAEMON_IDLE':     '3'
+		'GRAPHIFY_WORKTREE_STORES': os.join_path(scratch, 'stores')
+		'GRAPHIFY_MCP_EXE':         ''
+		'GRAPHIFY_SOURCE_DIR':      ''
+	}
+	mut old := map[string]string{}
+	for k, _ in vars {
+		old[k] = os.getenv(k)
+	}
+	old_cwd := os.getwd()
+	defer {
+		os.chdir(old_cwd) or { panic(err) }
+		for k, v in old {
+			os.setenv(k, v, true)
+		}
+	}
+	for k, v in vars {
+		os.setenv(k, v, true)
+	}
+	os.mkdir_all(os.join_path(scratch, 'daemon')) or { panic(err) }
+	input := os.join_path(scratch, 'requests ${time.now().unix_micro()}.txt')
+	os.write_file(input, requests.join('\n') + '\n') or { panic(err) }
+	os.chdir(cwd) or { panic(err) }
+	// the shell opens the requests as the server's stdin, whose end tells it its client is gone
+	res := $if windows {
+		// a script, so that cmd reads no quotes of ours as its own
+		mut cmd := '@"${exe}"'
+		for a in args {
+			cmd += ' "${a}"'
+		}
+		script := os.join_path(scratch, 'run ${time.now().unix_micro()}.cmd')
+		os.write_file(script, '${cmd} < "${input}"\r\n') or { panic(err) }
+		os.exec(['cmd', '/c', script])
+	} $else {
+		os.setenv('GRAPHIFY_TEST_INPUT', input, true)
+		mut sh := ['/bin/sh', '-c', 'exec "$0" "$@" < "$GRAPHIFY_TEST_INPUT"', exe]
+		sh << args
+		os.exec(sh)
+	}
+	mut replies := map[int]json2.Any{}
+	for line in res.output.split_into_lines() {
+		if !line.starts_with('{') {
+			continue
+		}
+		any := json2.decode[json2.Any](line) or { continue }
+		m := any.as_map()
+		// a reply to one of ours has a whole-number id, and no method
+		id := (m['id'] or { json2.null }).str()
+		if id.len > 0 && id.bytes().all(it.is_digit()) && 'method' !in m {
+			replies[id.int()] = any
+		}
+	}
+	return replies, res.output
+}
+
+// reply_text is the text of a tools/call reply.
+fn reply_text(replies map[int]json2.Any, id int) string {
+	reply := (replies[id] or { return '' }).as_map()
+	result := (reply['result'] or { return '' }).as_map()
+	mut text := ''
+	for part in (result['content'] or { return '' }).as_array() {
+		text += (part.as_map()['text'] or { json2.null }).str()
+	}
+	return text
+}
+
+// The server, started with a graph, a source directory and `--projects` as a client
+// starts it, serves what they name, from the session's directory, with no daemon.
+fn test_the_server_serves_what_its_arguments_name() {
+	fx := folder_fixture('stdio')
+	exe := build_server()
+	defer {
+		os.rmdir_all(fx.dir) or {}
+	}
+	// the V tree's graph, with a function of its own; the project is `main` of the fixture
+	base_src := os.join_path(fx.dir, 'base')
+	os.mkdir_all(base_src) or { panic(err) }
+	os.write_file(os.join_path(base_src, 'b.v'), 'module b\n\npub fn base_fn() {}\n') or {
+		panic(err)
+	}
+	base_out := os.join_path(fx.dir, 'base_out')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: base_src }), base_out,
+		graphify.ExtractReport{}) or { panic(err) }
+	base := os.join_path(base_out, 'graph.json')
+	projects := os.join_path(fx.dir, 'projects')
+	os.mkdir_all(projects) or { panic(err) }
+	os.cp_all(os.dir(fx.cfg.graph_path), os.join_path(projects, 'main'), true) or { panic(err) }
+	scratch := os.join_path(fx.dir, 'scratch')
+	os.mkdir_all(scratch) or { panic(err) }
+	node := '{"node":"helper"}'
+	// with the project store, from the project's directory: the project's helper, and the
+	// base's function under it; the handshake names the server
+	with_project, with_out := stdio_run(exe, [base, '--projects', projects], fx.main, scratch,
+		[stdio_initialize, stdio_initialized, stdio_tools, stdio_call(3, 'get_body', node),
+			stdio_call(4, 'get_node', '{"node":"base_fn"}')])
+	info := ((with_project[1] or { json2.null }).as_map()['result'] or { json2.null }).as_map()['serverInfo'] or {
+		json2.null
+	}
+	assert (info.as_map()['name'] or { json2.null }).str() == 'graphify', with_out
+	assert (info.as_map()['version'] or { json2.null }).str() == '0.0.1'
+	listed := (((with_project[2] or { json2.null }).as_map()['result'] or { json2.null }).as_map()['tools'] or {
+		json2.null
+	}).as_array().map((it.as_map()['name'] or { json2.null }).str())
+	assert listed == tool_list().map(it.name)
+	assert reply_text(with_project, 3).contains('from_main'), reply_text(with_project, 3)
+	assert reply_text(with_project, 4).contains('base_fn'), reply_text(with_project, 4)
+	// without the store, the project is not there; its flag with no value after it is no
+	// reason for the server not to start
+	for args in [[base], [base, '--projects']] {
+		alone, out := stdio_run(exe, args, fx.main, scratch, [stdio_initialize, stdio_initialized,
+			stdio_call(3, 'get_body', node), stdio_call(4, 'get_node', '{"node":"base_fn"}')])
+		assert reply_text(alone, 3).starts_with('no symbol matches: '), out
+		assert reply_text(alone, 4).contains('base_fn'), out
+	}
+	// a source directory in place of the graph's root: the body is read from there
+	other := os.join_path(fx.dir, 'other')
+	os.mkdir_all(os.join_path(other, 'lib')) or { panic(err) }
+	os.write_file(os.join_path(other, 'lib', 'lib.v'), 'module lib\n\npub fn helper() string {\n\treturn "from_other"\n}\n') or {
+		panic(err)
+	}
+	shared, shared_out := stdio_run(exe, [fx.cfg.graph_path, other], fx.dir, scratch, [
+		stdio_initialize,
+		stdio_initialized,
+		stdio_call(3, 'get_body', node),
+	])
+	assert reply_text(shared, 3).contains('from_other'), shared_out
+	// a call that names a folder is answered by the server that was started with the graph
+	named, named_out := stdio_run(exe, [fx.cfg.graph_path], fx.dir, scratch, [
+		stdio_initialize,
+		stdio_initialized,
+		stdio_call(3, 'get_body', body_args(fx.main)),
+	])
+	assert reply_text(named, 3).starts_with('(folder: this is the graph of ${fx.main})'), named_out
+	// none of them started a daemon
+	assert os.ls(os.join_path(scratch, 'daemon')) or { panic(err) } == []
+}
+
+// A server that finds a daemon, or starts one, leaves the graphs to it: it reads none
+// itself, and the answer comes from the daemon.
+fn test_the_server_with_a_daemon_reads_no_graph_itself() {
+	exe := build_server()
+	dir := os.join_path(os.temp_dir(), 'gf stdio daemon ${os.getpid()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	src := os.join_path(dir, 'src')
+	os.mkdir_all(src) or { panic(err) }
+	os.write_file(os.join_path(src, 'a.v'), 'module a\n\npub fn only_fn() {}\n') or { panic(err) }
+	out := os.join_path(dir, 'out')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), out, graphify.ExtractReport{}) or {
+		panic(err)
+	}
+	scratch := os.join_path(dir, 'scratch')
+	os.mkdir_all(scratch) or { panic(err) }
+	replies, output := stdio_run_with(exe, [os.join_path(out, 'graph.json')], dir, scratch,
+		[stdio_initialize, stdio_initialized, stdio_call(3, 'get_node', '{"node":"only_fn"}')],
+		true)
+	// the daemon runs for a few seconds after, and its files are not to be removed under it
+	daemon_dir := os.join_path(scratch, 'daemon')
+	for _ in 0 .. 150 {
+		files := os.ls(daemon_dir) or { []string{} }
+		if !files.any(it.ends_with('.sock')) {
+			break
+		}
+		time.sleep(200 * time.millisecond)
+	}
+	assert reply_text(replies, 3).contains('only_fn'), output
+	assert output.contains('started the daemon at'), output
+	assert !output.contains('graphify-mcp: loaded'), output
+}
+
+// A daemon that goes away again as soon as it is connected to again is given up on: the
+// session reads the graphs itself, and no longer holds the connection that failed.
+fn test_a_session_whose_daemon_goes_away_twice_gives_it_up() {
+	fx := folder_fixture('gone twice')
+	old := os.getenv('GRAPHIFY_DAEMON_DIR')
+	defer {
+		os.setenv('GRAPHIFY_DAEMON_DIR', old, true)
+		os.rmdir_all(fx.dir) or {}
+	}
+	dir := daemon_files_dir('twice')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.setenv('GRAPHIFY_DAEMON_DIR', dir, true)
+	socket := os.join_path(dir, daemon_name(fx.cfg) + '.sock')
+	mut listener := unix.listen_stream(socket) or { panic(err) }
+	listener.set_accept_timeout(10 * time.second)
+	// takes two connections and drops each, so that the second is what the session
+	// reconnected to
+	fake := spawn fn [mut listener] () bool {
+		for _ in 0 .. 2 {
+			mut conn := listener.accept() or { return false }
+			conn.close() or {}
+		}
+		listener.close() or {}
+		return true
+	}()
+	mut s := &Session{
+		cfg:  fx.cfg
+		here: fx.main
+	}
+	s.remote = unix.connect_stream(socket) or { panic(err) }
+	text, is_error := s.answer('get_body', '{"node":"helper"}')
+	dropped := fake.wait()
+	assert dropped
+	assert !is_error && text.contains('from_main'), text
+	assert isnil(s.remote)
+}
+
+// A server that has a graphify beside it says when the graph it serves was extracted by
+// another build of it; one given a source directory, whose graph is another machine's,
+// compares nothing.
+fn test_the_server_beside_a_graphify_says_when_the_graph_is_from_another_build() {
+	exe := build_server()
+	dir := os.join_path(os.temp_dir(), 'gf stdio build ${os.getpid()}')
+	cli := graphify.cli_beside(exe)
+	defer {
+		os.rm(cli) or {}
+		os.rmdir_all(dir) or {}
+	}
+	src := os.join_path(dir, 'src')
+	os.mkdir_all(src) or { panic(err) }
+	os.write_file(os.join_path(src, 'a.v'), 'module a\n\npub fn only_fn() {}\n') or { panic(err) }
+	out := os.join_path(dir, 'out')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), out, graphify.ExtractReport{}) or {
+		panic(err)
+	}
+	manifest_path := os.join_path(out, 'manifest.json')
+	mut manifest := (json2.decode[json2.Any](os.read_file(manifest_path) or { panic(err) }) or {
+		panic(err)
+	}).as_map()
+	manifest['binary_hash'] = json2.Any('a build that is not the one beside the server')
+	os.write_file(manifest_path, json2.encode(manifest)) or { panic(err) }
+	os.write_file(cli, 'not a graphify') or { panic(err) }
+	scratch := os.join_path(dir, 'scratch')
+	os.mkdir_all(scratch) or { panic(err) }
+	graph := os.join_path(out, 'graph.json')
+	call := [stdio_initialize, stdio_initialized, stdio_call(3, 'get_node', '{"node":"only_fn"}')]
+	own, own_out := stdio_run(exe, [graph], dir, scratch, call)
+	assert reply_text(own, 3).contains('extracted by a different graphify build than '), own_out
+	shared, shared_out := stdio_run(exe, [graph, src], dir, scratch, call)
+	assert reply_text(shared, 3).contains('only_fn'), shared_out
+	assert !reply_text(shared, 3).contains('different graphify build'), shared_out
+}
+
+// A lookup that finds nothing while the worktree is extracted waits for the extract, and
+// is answered from the graph it publishes (App.answer).
+fn test_a_lookup_that_finds_nothing_waits_for_the_extract_running() {
+	dir := os.join_path(os.temp_dir(), 'graphify missed worktree ${os.getpid()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	src := os.join_path(dir, 'src')
+	os.mkdir_all(os.join_path(src, 'lib')) or { panic(err) }
+	lib := os.join_path(src, 'lib', 'lib.v')
+	os.write_file(lib, 'module lib\n\npub fn helper() int {\n\treturn 1\n}\n') or { panic(err) }
+	store := os.join_path(dir, 'store')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), store, graphify.ExtractReport{}) or {
+		panic(err)
+	}
+	path := os.join_path(store, 'graph.json')
+	mut app := new_app(Config{ graph_path: path }, dir, &BaseCache{}) or { panic(err) }
+	app.wt = Worktree{
+		graph:   path
+		root:    src
+		path:    path
+		ready:   true
+		running: true
+		done:    chan string{cap: 1}
+	}
+	// the worktree gains a function while its extract runs, which publishes the graph
+	os.write_file(lib, 'module lib\n\npub fn helper() int {\n\treturn 1\n}\n\npub fn added_later() int {\n\treturn 2\n}\n') or {
+		panic(err)
+	}
+	app.wt.state = graphify.worktree_state(src)
+	app.wt.state_at = 0
+	done := app.wt.done
+	extract := spawn fn [src, store, done] () {
+		time.sleep(200 * time.millisecond)
+		graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), store,
+			graphify.ExtractReport{}) or { panic(err) }
+		done <- ''
+	}()
+	text, is_error := app.answer('get_node', '{"node":"added_later"}')
+	extract.wait()
+	assert !is_error
+	assert text.contains('fn added_later'), text
+}
+
+// ...but one that finds what it looked for does not wait, and neither does a tool error.
+fn test_a_lookup_that_finds_something_does_not_wait_for_the_extract() {
+	dir := os.join_path(os.temp_dir(), 'graphify found worktree ${os.getpid()}')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	src := os.join_path(dir, 'src')
+	os.mkdir_all(os.join_path(src, 'lib')) or { panic(err) }
+	os.write_file(os.join_path(src, 'lib', 'lib.v'), 'module lib\n\npub fn helper() int {\n\treturn 1\n}\n') or {
+		panic(err)
+	}
+	store := os.join_path(dir, 'store')
+	graphify.write_bundle(graphify.build_graph(graphify.Options{ root: src }), store, graphify.ExtractReport{}) or {
+		panic(err)
+	}
+	path := os.join_path(store, 'graph.json')
+	mut app := new_app(Config{ graph_path: path }, dir, &BaseCache{}) or { panic(err) }
+	// an extract that does not end: a lookup that waited for it would take 30 s
+	app.wt = Worktree{
+		graph:   path
+		root:    src
+		path:    path
+		ready:   true
+		running: true
+		done:    chan string{cap: 1}
+	}
+	app.wt.state = graphify.worktree_state(src)
+	app.wt.state_at = time.now().unix()
+	started := time.now()
+	text, is_error := app.answer('get_node', '{"node":"helper"}')
+	assert !is_error && text.contains('fn helper'), text
+	missing, bad := app.answer('get_node', '{}')
+	assert bad, missing
+	assert time.since(started) < 10 * time.second
+	assert app.wt.running
 }

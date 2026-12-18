@@ -71,10 +71,10 @@ fn daemon_name(cfg Config) string {
 const answer_timeout = 10 * time.minute
 
 // connect_daemon connects to the daemon for `cfg`, starting one when there is none,
-// and waits for it to listen; nil when none can be had.
-fn connect_daemon(cfg Config) &unix.StreamConn {
+// and waits for it to listen; none when none can be had.
+fn connect_daemon(cfg Config) ?&unix.StreamConn {
 	dir := daemon_dir()
-	os.mkdir_all(dir) or { return unsafe { nil } }
+	os.mkdir_all(dir) or { return none }
 	socket := os.join_path(dir, daemon_name(cfg) + '.sock')
 	if mut conn := unix.connect_stream(socket) {
 		conn.set_read_timeout(answer_timeout)
@@ -82,7 +82,7 @@ fn connect_daemon(cfg Config) &unix.StreamConn {
 	}
 	start_daemon(cfg) or {
 		eprintln('graphify-mcp: cannot start the daemon: ${err}')
-		return unsafe { nil }
+		return none
 	}
 	// it listens before it reads a graph
 	for _ in 0 .. 100 {
@@ -94,14 +94,18 @@ fn connect_daemon(cfg Config) &unix.StreamConn {
 		}
 	}
 	eprintln('graphify-mcp: the daemon did not listen at ${socket}')
-	return unsafe { nil }
+	return none
 }
 
 // start_daemon runs this server's binary as the daemon for `cfg`. Its stdio is
 // pipes, not the client's: it puts its own in place of them (run_daemon). On Windows
 // it runs a copy of the binary, made beside the socket and named after the daemon,
-// detached (start_detached).
+// detached (start_detached). In a test binary it starts nothing: that binary would run
+// the tests again as the daemon, and each of those would start the next.
 fn start_daemon(cfg Config) ! {
+	$if test {
+		return error('a test binary does not start a daemon')
+	}
 	mut args := ['--daemon', cfg.graph_path]
 	if cfg.src_dir != '' {
 		args << cfg.src_dir

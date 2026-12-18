@@ -183,7 +183,7 @@ fn main() {
 	// one daemon answers for every session (daemon.v); without one, this server
 	// reads the graphs itself
 	if daemon_enabled() {
-		sess.remote = connect_daemon(cfg)
+		sess.remote = connect_daemon(cfg) or { unsafe { nil } }
 	}
 	if isnil(sess.remote) {
 		sess.app = new_app(cfg, sess.here, sess.bases) or {
@@ -332,7 +332,7 @@ fn (mut s Session) answer(name string, arguments string) (string, bool) {
 		if text, is_error := s.ask(name, arguments) {
 			return text, is_error
 		}
-		s.remote = connect_daemon(s.cfg)
+		s.remote = connect_daemon(s.cfg) or { unsafe { nil } }
 		if !isnil(s.remote) {
 			if text, is_error := s.ask(name, arguments) {
 				return text, is_error
