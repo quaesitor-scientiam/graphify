@@ -23,6 +23,8 @@ pub enum EdgeKind {
 	implements // type -> interface
 	embeds     // struct -> embedded struct
 	references // symbol -> type it mentions
+	reads      // declaration -> field it reads (see field_uses.v)
+	writes     // declaration -> field it changes
 }
 
 // EdgeProvenance marks how confidently an edge's `to` was determined.
@@ -42,7 +44,8 @@ pub enum EdgeKind {
 // field resolves to the field instead. On a `references` or `embeds` edge,
 // `undeclared` marks a `C.` or `JS.` type that no declaration in the program
 // names, or several the referencing code can't see do (see host_type_ref), and
-// the report counts it as external.
+// the report counts it as external. On a `reads` or `writes` edge it marks a use of a
+// field whose struct isn't known, whose `to` stays the field's bare name.
 // `comptime` marks one of the edges of a call on `x.$(field.name)` in a
 // `$for field in T.fields` loop: each iteration is another field, so the call
 // is linked to the method on every field type the loop reaches, one edge each
@@ -115,7 +118,8 @@ pub:
 	// arg_sites holds, for a call, the argument recipes of each call site
 	// it stands for: a site's arguments are joined by \x0b, sites by \x07. A generic
 	// callee's type parameters are found from them (see instantiations in infer.v).
-	// Extraction-only and not persisted.
+	// On a field use, it is instead the name of the method called on the field, if any
+	// (note_method in field_uses.v). Extraction-only and not persisted.
 	arg_sites string @[json: '-']
 	// guards holds, for a method call, the comptime conditions on a type parameter
 	// around it that the call is compiled under: each is `+` for the block it is in
@@ -126,7 +130,8 @@ pub:
 	// lines are the lines of a `calls` edge's call sites, in the caller's file, in
 	// order: an edge stands for every call of its callee in one declaration. A
 	// `references` edge from a body has the lines its type is named on (add_body_ref
-	// in backend_v.v); one from a signature or a field's type has none. Written to
+	// in backend_v.v); one from a signature or a field's type has none. A `reads` or
+	// `writes` edge has the lines of the field's uses. Written to
 	// graph.json; empty on other edges, and on a graph extracted before them.
 	lines []int
 	// build is the condition, as a `$if` would write it, under which V compiles a
@@ -230,6 +235,13 @@ pub struct Library {
 pub mut:
 	roots   map[string]string
 	symbols []Symbol
+}
+
+// is_field_use reports whether the edge is a read or a write of a field. Such an edge is
+// kept apart from the rest: the index has it in Index.uses and not in Index.edges, so no
+// path, query, community or export has one.
+pub fn (e Edge) is_field_use() bool {
+	return e.kind in [EdgeKind.reads, .writes]
 }
 
 // add_symbol appends a symbol and returns its id for convenient edge wiring.

@@ -19,7 +19,7 @@ repository.
 
 - `overview` / `skeleton <path>` — body-less map of the codebase
 - `query_graph(text)` / `query` — token-bounded traversal from matching symbols
-- `get_node(node)` / `explain` — a symbol + its relationships (defines, references, embeds, calls), each with `file:line`
+- `get_node(node)` / `explain` — a symbol + its relationships (defines, references, embeds, calls; for a field, who changes and who reads it), each with `file:line`
 - `get_body(node)` / `body` — the source of ONE declaration (instead of reading its file)
 - `shortest_path(a, b)` / `path` — how two symbols connect
 

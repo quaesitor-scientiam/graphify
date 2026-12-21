@@ -783,7 +783,7 @@ fn tool_list() []mcp.Tool {
 			'dfs':    prop('boolean', 'walk depth-first instead of breadth-first (default false)')
 		}, ['text'])),
 		tool('get_node',
-			'Summarize one symbol: signature, location, and its relationships (defines/defined-in, references/referenced-by, embeds, calls/called-by) — each with file:line.', schema({
+			'Summarize one symbol: signature, location, and its relationships (defines/defined-in, references/referenced-by, embeds, calls/called-by) — each with file:line. For a field, also who changes it and who reads it, with the lines.', schema({
 			'node': prop('string', 'symbol name or id')
 		}, ['node'])),
 		tool('get_body',

@@ -129,6 +129,10 @@ mut:
 	// body_line is the line of the last node the body walk met that has a place (see
 	// body_type_refs)
 	body_line int
+	// field_roles and field_methods are what the walk noted about a selector, by its node,
+	// before reaching it: how it is used, and the method called on it (field_uses.v)
+	field_roles   map[int]FieldRole
+	field_methods map[int]string
 }
 
 fn extract_v3(path string, src string, rel string, real_path string) FileResult {
@@ -2586,6 +2590,7 @@ fn (mut f V3File) walk(id flat.NodeId, ctx V3CallCtx, mut edges []Edge, mut seen
 	n := f.node(id)
 	kids := f.kids(id)
 	f.body_type_refs(n, kids, ctx, mut edges, mut seen)
+	f.record_field_uses(id, n, kids, ctx, mut edges, mut seen)
 	match n.kind {
 		.call {
 			if kids.len > 0 {
@@ -4462,6 +4467,40 @@ fn (f &V3File) js_path(id flat.NodeId) ?string {
 	return '${root}.${n.value_text()}'
 }
 
+// receiver_of is the receiver `id` of a method call or a field use: its type when the code
+// writes it (Edge.recv_type), and otherwise the recipe for working it out (Edge.recv_recipe),
+// which for a narrowed variable also carries its declared type (see narrowed).
+fn (f &V3File) receiver_of(id flat.NodeId, ctx V3CallCtx) (string, string) {
+	target := f.node(id)
+	mut rt := ''
+	if target.kind == .ident {
+		if ctx.recv_name != '' && target.value_text() == ctx.recv_name {
+			rt = ctx.recv_type
+		} else if t := ctx.locals[target.value_text()] {
+			rt = t
+		}
+	} else if target.kind == .struct_init && target.value_text() != '' {
+		rt = f.recv_type(target.value_text())
+	}
+	if rt != '' {
+		return rt, ''
+	}
+	mut recipe := f.recipe(id, ctx)
+	if target.kind == .ident && target.value_text() in ctx.fallbacks && recipe != '' {
+		recipe += recipe_alt + ctx.fallbacks[target.value_text()]
+	}
+	return '', recipe
+}
+
+// site_build is the builds that compile what is walked under this context (Edge.build).
+fn (ctx V3CallCtx) site_build() string {
+	mut build := ''
+	for c in ctx.builds {
+		build = join_build(build, c)
+	}
+	return build
+}
+
 // record_call adds one `calls` edge per distinct callee in a body (see
 // callee). A method call carries its receiver's type when the code writes it
 // (recv_type), and otherwise the recipe for working it out (recv_recipe), so
@@ -4471,23 +4510,7 @@ fn (mut f V3File) record_call(callee_id flat.NodeId, args []flat.NodeId, ctx V3C
 	mut rt := ''
 	mut recipe := ''
 	if is_method {
-		target := f.node(target_id)
-		if target.kind == .ident {
-			if ctx.recv_name != '' && target.value_text() == ctx.recv_name {
-				rt = ctx.recv_type
-			} else if t := ctx.locals[target.value_text()] {
-				rt = t
-			}
-		} else if target.kind == .struct_init && target.value_text() != '' {
-			rt = f.recv_type(target.value_text())
-		}
-		if rt == '' {
-			recipe = f.recipe(target_id, ctx)
-			// a narrowed variable also carries its declared type (see narrowed)
-			if target.kind == .ident && target.value_text() in ctx.fallbacks && recipe != '' {
-				recipe += recipe_alt + ctx.fallbacks[target.value_text()]
-			}
-		}
+		rt, recipe = f.receiver_of(target_id, ctx)
 	}
 	if name == '' || name.starts_with('$') || name.starts_with('__v_') || name.starts_with('__v3_')
 		|| name == '__addr' {
@@ -4507,11 +4530,7 @@ fn (mut f V3File) record_call(callee_id flat.NodeId, args []flat.NodeId, ctx V3C
 		''
 	}
 	key := '${name}\x00${rt}\x00${recipe}\x00${value_call}\x00${guards}'
-	// the builds that compile this call site (Edge.build)
-	mut build := ''
-	for c in ctx.builds {
-		build = join_build(build, c)
-	}
+	build := ctx.site_build()
 	// a call keeps its argument recipes, one site at a time, since a generic callee's type
 	// parameters come from every call site, a method's own (`encode[T](val T)`) as a free
 	// function's; a repeat call merges into the edge its first call made. Each site starts with
