@@ -8,6 +8,7 @@
 //
 //   v run bin/sample-accuracy.vsh S:\graph_data\vlang                  # 1000 sites, seed 20261110
 //   v run bin/sample-accuracy.vsh <graph> -kind references             # inferred reference edges
+//   v run bin/sample-accuracy.vsh <graph> -kind fields                 # fields read and changed
 //   v run bin/sample-accuracy.vsh <graph> -kind missing-references     # type names no edge links
 //   v run bin/sample-accuracy.vsh <graph> -kind missing-calls          # calls no edge links
 //   v run bin/sample-accuracy.vsh <graph> -provenance extracted        # extracted edges instead
@@ -48,7 +49,8 @@
 // the edge is from), its callee (the declaration it is to) and one line of the
 // edge's `lines`. A reference edge is scored whole (a signature's has no `lines`, and a
 // body's are not used): its unit is the edge, asked at up to 8 lines of its `from` (in each file declaring that id) that name its target, and
-// scored by its best one. V3 is asked `-vls-mode -line-info file:line:gd^col`
+// scored by its best one. A field use (-kind fields, the `reads` and `writes` edges) is
+// asked at its own line, as a call is. V3 is asked `-vls-mode -line-info file:line:gd^col`
 // at the callee's name on that line, inside a program that compiles the file. V3
 // checks only the bodies a program reaches, so a site is asked in one program after
 // another until one answers: the file itself (a test, or a main program), its
@@ -106,6 +108,8 @@ const type_kinds = [4, 5, 6, 9] // struct, enum, interface, type alias
 const callable_kinds = [kind_function, kind_method, 7, 8, 10]
 const edge_calls = 1
 const edge_references = 5
+const edge_reads = 6
+const edge_writes = 7
 const prov_extracted = 0
 const prov_inferred = 1
 const prov_undeclared = 2
@@ -197,7 +201,7 @@ struct SourceFile {
 struct Options {
 mut:
 	graph     string
-	kind      string = 'calls'    // or 'references', 'missing-references' or 'missing-calls'
+	kind      string = 'calls'    // or 'references', 'fields', 'missing-references' or 'missing-calls'
 	prov      string = 'inferred' // or 'extracted', or for calls 'undeclared': the edges sampled
 	n         int    = 1000
 	seed      u64    = 20261110
@@ -281,7 +285,7 @@ mut:
 fn main() {
 	opts := parse_args(os.args[1..]) or {
 		eprintln(err.msg())
-		eprintln('usage: v run bin/sample-accuracy.vsh <graph dir or graph.json> [-kind calls|references|missing-references|missing-calls] [-provenance inferred|extracted|undeclared] [-n 1000] [-seed 20261110] [-out dir] [-v3 binary] [-no-worlds] [-self-test] [-timeout 300]')
+		eprintln('usage: v run bin/sample-accuracy.vsh <graph dir or graph.json> [-kind calls|references|fields|missing-references|missing-calls] [-provenance inferred|extracted|undeclared] [-n 1000] [-seed 20261110] [-out dir] [-v3 binary] [-no-worlds] [-self-test] [-timeout 300]')
 		exit(2)
 	}
 	graph_path := if os.is_dir(opts.graph) {
@@ -381,10 +385,14 @@ fn main() {
 		missing_places(mut ctx, g, by_pos, opts, commit, graph_path)
 		return
 	}
-	edge_kind := if opts.kind == 'references' { edge_references } else { edge_calls }
+	edge_kinds := match opts.kind {
+		'references' { [edge_references] }
+		'fields' { [edge_reads, edge_writes] }
+		else { [edge_calls] }
+	}
 	// a reference edge is scored as one unit (line 0), asked at the lines of its `from`
 	// declaration that name its target, as a signature's has no `lines`
-	by_edge := edge_kind == edge_references
+	by_edge := opts.kind == 'references'
 	prov := match opts.prov {
 		'extracted' { prov_extracted }
 		'undeclared' { prov_undeclared }
@@ -397,7 +405,7 @@ fn main() {
 		// (count_provenance in bundle.v); inferred ones stay unfiltered, as before, as on a
 		// project graph many go to a library declaration
 		// (an undeclared edge's target is a name, never a symbol)
-		if e.kind == edge_kind && e.provenance == prov && (prov != prov_extracted || e.to in syms) {
+		if e.kind in edge_kinds && e.provenance == prov && (prov != prov_extracted || e.to in syms) {
 			if by_edge {
 				units << Unit{
 					from: e.from
@@ -441,7 +449,7 @@ fn main() {
 		site_targets[site_key(u.from, u.line, by_edge)] = map[string]bool{}
 	}
 	for e in g.edges {
-		if e.kind != edge_kind {
+		if e.kind !in edge_kinds {
 			continue
 		}
 		lines := if by_edge { [0] } else { e.lines }
@@ -463,7 +471,7 @@ fn main() {
 			target := syms[u.to] or { GSymbol{} }
 			others := by_name[target.name].filter(it != u.to
 				&& it !in site_targets[site_key(u.from, u.line, by_edge)]
-				&& same_role(syms[it].kind, target.kind, edge_kind))
+				&& same_role(syms[it].kind, target.kind, edge_kinds[0]))
 			if others.len > 0 {
 				corrupted << Unit{
 					from: u.from
@@ -525,7 +533,7 @@ fn main() {
 				rows << row
 				continue
 			}
-			row.cols = if by_edge {
+			row.cols = if by_edge || opts.kind == 'fields' {
 				mention_columns(src[ln - 1], name)
 			} else {
 				name_columns(src[ln - 1], name)
@@ -670,8 +678,8 @@ fn parse_args(args []string) !Options {
 				// strconv refuses a number too big for its type; `.int()` would clamp it
 				match a {
 					'-kind' {
-						if v !in ['calls', 'references', 'missing-references', 'missing-calls'] {
-							return error('-kind is calls, references, missing-references or missing-calls, not `${v}`')
+						if v !in ['calls', 'references', 'fields', 'missing-references', 'missing-calls'] {
+							return error('-kind is calls, references, fields, missing-references or missing-calls, not `${v}`')
 						}
 						o.kind = v
 					}
@@ -980,6 +988,7 @@ fn folder_of(path string) string {
 fn unit_name(kind string) string {
 	return match kind {
 		'references' { 'reference edges' }
+		'fields' { 'field uses' }
 		'missing-references' { 'type names in bodies' }
 		'missing-calls' { 'calls written in bodies' }
 		else { 'call sites' }
@@ -1955,7 +1964,8 @@ fn summarize(rows []Row, population int, opts Options, commit string, graph_path
 	} else {
 		''
 	}}')
-	for st in ['correct', 'extra', 'wrong', 'not-in-graph', 'silent', 'no-answer', 'name-not-on-line', 'no-source'] {
+	for st in ['correct', 'extra', 'wrong', 'not-in-graph', 'silent', 'no-answer', 'name-not-on-line',
+		'no-source'] {
 		if counts[st] > 0 {
 			s.writeln('  ${st:-17} ${counts[st]}')
 		}

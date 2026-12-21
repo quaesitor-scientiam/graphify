@@ -610,7 +610,7 @@ fn imports_of_symbols(symbols []Symbol) []string {
 }
 
 // keep_reached_library moves the library's symbols, `g.symbols[project_len..]`, out
-// of the project's: the declarations the project's calls, references and embeds reach
+// of the project's: the declarations the project's calls, references, embeds and field uses reach
 // go into `g.library` with their parents, one per id, each with the last line of its
 // body, and the rest go, with every edge made in a library file (`lib_files`). An id
 // the project declares too, a `C.` binding both have, stays the project's. A module
@@ -656,7 +656,7 @@ fn keep_reached_library(mut g Graph, project_len int, lib LibraryRoots, lib_file
 		}
 	}
 	for e in g.edges {
-		if e.kind in [EdgeKind.calls, .references, .embeds] && e.to in by_id
+		if e.kind in [EdgeKind.calls, .references, .embeds, .reads, .writes] && e.to in by_id
 			&& (!in_library(e) || in_vmodules(e)) {
 			keep[e.to] = true
 		}
@@ -743,7 +743,7 @@ pub fn build_graph(opts Options) Graph {
 			g.edges << edges
 		} else {
 			for e in edges {
-				if e.kind != .calls {
+				if e.kind != .calls && !e.is_field_use() {
 					g.edges << e
 				}
 			}
@@ -832,13 +832,14 @@ fn has_defines_edge(s Symbol) bool {
 }
 
 // keeps_library_edge says whether the graph keeps `e`, an edge of the library
-// file `rel`. A call inside vlib is not one of the project's, nor is a type a vlib
-// body names (a reference with lines, see add_body_ref); a module from VMODULES is
+// file `rel`. A call inside vlib is not one of the project's, nor is a field it uses or a
+// type a vlib body names (a reference with lines, see add_body_ref); a module from VMODULES is
 // kept whole, calls and all (keep_reached_library). The edges say which file they
 // come from, which keep_reached_library goes by, since a `C.` binding's id is one
 // for the project and the library.
 fn keeps_library_edge(e Edge, rel string) bool {
-	return (e.kind != .calls && !(e.kind == .references && e.lines.len > 0))
+	return (e.kind != .calls && !e.is_field_use()
+		&& !(e.kind == .references && e.lines.len > 0))
 		|| rel.starts_with(lib_vmodules_prefix)
 }
 
@@ -1090,7 +1091,7 @@ fn disambiguate_ids(mut g Graph) {
 	// a colliding function's id keeps its id, and its edges keep it too.
 	for i in 0 .. g.edges.len {
 		e := g.edges[i]
-		if (e.kind == .calls || e.kind == .embeds || e.kind == .references)
+		if (e.kind == .calls || e.kind == .embeds || e.kind == .references || e.is_field_use())
 			&& renamed_at[site_key(e.from, e.file)] {
 			g.edges[i] = Edge{
 				...e
@@ -1753,6 +1754,18 @@ fn resolve_edges(mut g Graph) {
 	// can resolve to the same declaration; keep one, `extracted` if either is
 	mut seen_call := map[string]int{}
 	for raw in g.edges {
+		if raw.is_field_use() {
+			for e in inf.resolve_field_use(raw) {
+				key := '${e.kind}\x00${e.provenance}\x00${e.from}\x00${e.to}'
+				if at := seen_call[key] {
+					resolved.add_lines(at, e)
+				} else {
+					seen_call[key] = resolved.len
+					resolved.push(e)
+				}
+			}
+			continue
+		}
 		mut e := raw
 		// `_zbr_ty_Point.new(4)`, a static of a type named without a capital (lowercase_type), which
 		// the walk took for a method of a value: the static call `callee` makes of a capitalized one

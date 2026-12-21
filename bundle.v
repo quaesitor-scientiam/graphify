@@ -267,6 +267,7 @@ pub fn (g Graph) report() string {
 	b << '- calls: ${calls_prov.str()}'
 	b << '- references: ${refs_prov.str()}'
 	b << '- embeds: ${embeds_prov.str()}'
+	b << field_use_counts(edges)
 	b << ''
 	b << '## Most connected symbols'
 	for entry in top_by_degree(idx, 10) {
@@ -349,6 +350,8 @@ fn edge_kind_str(k EdgeKind) string {
 		.implements { 'implements' }
 		.embeds { 'embeds' }
 		.references { 'references' }
+		.reads { 'reads' }
+		.writes { 'writes' }
 	}
 }
 

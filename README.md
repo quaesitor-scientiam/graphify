@@ -82,7 +82,7 @@ Pipeline: `walk files -> extract_v_file(file) -> []Symbol + []Edge -> Graph -> e
 ### Model
 
 - `Symbol{ id, name, kind, signature, file, line, end_line, is_pub, parent, doc }` — `end_line` is what lets `get_body` read one declaration instead of a whole file; `doc` is the `//` block directly above it
-- `Edge{ from, to, kind, provenance, lines }` — kinds: `defines`, `calls`, `imports`, `implements`, `embeds`, `references`. A `references` edge is a type a declaration names. One its signature, its fields, its alias or a global's type names records no lines. One only its body names (a struct literal, an array or map literal, a cast, `as`/`is`, a match branch, a function literal's types, a generic call's type argument, `sizeof`/`typeof`, `$if x is T` or `!is T`, a type before a field such as `Color.red` or `Foo.new()`, a `$for` loop's type, an ORM query's table), or a constant's, global's or field default's value, records the lines it is named on in `graph.json`; a type named in both is one edge, with no lines. A type's generic arguments and a map's key, `Bar[Foo]` and `map[Foo]int`, are types it names too, in a signature as in a body. A field's default value is the field's own, apart from its struct's reference to the field's type. `explain` and `get_node` list references without their lines. `provenance` (`extracted`/`inferred`) is set on resolved `calls`, `embeds`, and `references` edges, and `undeclared` on an unresolved call that has no declaration to resolve to, or on a `C.` or `JS.` type reference that nothing declares, and `comptime` on each of the edges a call on `x.$(field.name)` in a `$for field in T.fields` loop makes, one per field type — see the edge provenance item in Status
+- `Edge{ from, to, kind, provenance, lines }` — kinds: `defines`, `calls`, `imports`, `implements`, `embeds`, `references`, `reads`, `writes`. A `references` edge is a type a declaration names. One its signature, its fields, its alias or a global's type names records no lines. One only its body names (a struct literal, an array or map literal, a cast, `as`/`is`, a match branch, a function literal's types, a generic call's type argument, `sizeof`/`typeof`, `$if x is T` or `!is T`, a type before a field such as `Color.red` or `Foo.new()`, a `$for` loop's type, an ORM query's table), or a constant's, global's or field default's value, records the lines it is named on in `graph.json`; a type named in both is one edge, with no lines. A type's generic arguments and a map's key, `Bar[Foo]` and `map[Foo]int`, are types it names too, in a signature as in a body. A field's default value is the field's own, apart from its struct's reference to the field's type. `explain` and `get_node` list references without their lines. A `reads` or `writes` edge is a field a declaration's body uses, with the lines it does so on; see [Field uses](#field-uses). `provenance` (`extracted`/`inferred`) is set on resolved `calls`, `embeds`, and `references` edges, and `undeclared` on an unresolved call that has no declaration to resolve to, or on a `C.` or `JS.` type reference that nothing declares, and `comptime` on each of the edges a call on `x.$(field.name)` in a `$for field in T.fields` loop makes, one per field type — see the edge provenance item in Status
 - **`implements` is a declared vocabulary slot, not a planned feature.** V's interfaces are satisfied structurally — there is no `impl X for Y` syntax to read off the AST, so detecting it means matching a candidate's resolved method/field set (including through embeds) against every visible interface's, which needs a whole-program, fully-resolved type table exactly like `v/ast/table.does_type_implement_interface` builds — the opposite of graphify's per-file, parallel-worker, cacheable extraction. Investigated concretely, not just deferred by assumption: real yield data across 3 real corpora (V's own compiler, this project, and a real `veb`-framework app) found the obvious pitch — a project's own type implementing a project's own interface — in **zero of 288 measured pairs**, including a corpus that declares 6 of its own interfaces specifically to test this. The one real signal (app code satisfying a *framework's* interface) scored 2 meaningful pairs in the one corpus built to have it; the other 286 pairs were stdlib-satisfying-stdlib facts (`io.ReaderWriter`, `IError`) — the same static fact in every V program, not project-specific insight. Building this would mean a standing compiler-patch dependency (forking or upstreaming a change to `v/ast/table.v`) for a feature that, on the best evidence gathered, finds a handful of edges per framework-consumer project and nothing in most others.
 
 ### Emitters
@@ -493,7 +493,7 @@ same server works with both Claude Code and Codex:
 | --- | --- |
 | `overview` | body-less skeleton map of the whole codebase |
 | `query_graph(text, budget?, dfs?)` | token-bounded traversal from the symbols that match every word of `text` (in name, signature, file or doc), best first |
-| `get_node(node)` | a symbol + its relationships (defines, references, embeds, calls), each with file:line; a call also with the lines it is made on; for a declaration only some builds compile, their condition (`[$if use_openssl ?]`) and the other builds' declarations of it; for a call made only inside a `$if`, its condition (`at line 39 [$if linux]`); a call through a fn-typed field, `[field]` (`on_running (vlib/net/http/server.v:64) [field]`), as it isn't a method call |
+| `get_node(node)` | a symbol + its relationships (defines, references, embeds, calls), each with file:line; a field also with who reads it and who changes it ([Field uses](#field-uses)); a call also with the lines it is made on; for a declaration only some builds compile, their condition (`[$if use_openssl ?]`) and the other builds' declarations of it; for a call made only inside a `$if`, its condition (`at line 39 [$if linux]`); a call through a fn-typed field, `[field]` (`on_running (vlib/net/http/server.v:64) [field]`), as it isn't a method call |
 | `get_body(node)` | the source of ONE declaration by name (instead of reading its file); notes when that file has changed since the graph was built |
 | `get_neighbors(node)` | names of all directly linked symbols |
 | `shortest_path(a, b, routes?)` | how `a` reaches `b`: how many chains of calls lead from `a` to `b` (at most 10 calls longer than the shortest, and none through builds that contradict each other, `use_openssl ?` and `!use_openssl ?`), and the 5 shortest (`routes` for up to 50), those the default build has first, each call with the line it is made on and its `[$if …]` build, each route with the build it needs (or those from `b` to `a`); with none either way, the shortest link through any relation |
@@ -516,6 +516,37 @@ A call is listed with the lines it is made on, in the caller's file:
 them on each `calls` edge as `lines`, and on a `references` edge from a body (see
 Model); a graph extracted before has none, and lists its calls as before until it is
 extracted again.
+
+#### Field uses
+
+`explain` and `get_node` on a field list who changes it and who reads it:
+`changed by    : bump (app/app.v:9) at line 10`. A change is an assignment to the field or to an
+element of it, `++`, `--`, `<<`, a struct literal that sets it, handing it over as `mut`, a
+`for mut` loop over it, or calling a method on it, or on an element of it, that takes its
+receiver as `mut`. Everything else is a read, `&app.gen` included: a change made later through
+that pointer isn't seen.
+
+The struct is worked out from the type of what is before the dot. Where it can't be,
+`not placed` counts the uses of a field of that name, and names up to 10 of the functions, so
+a missing use is not taken for none. Setting a field in a short-form argument, `f(name: value)`,
+is counted there too. Not recorded, and not counted: the fields of builtin's `string`, `array`
+and `map`, such as `.len`, and a channel's; uses inside vlib when the graph is a project's; a
+field reached by its name at compile time, `x.$(field.name)`; and the fields that a literal
+without names, `User{base, 4}`, sets in a struct that embeds another or isn't known. A call of a
+function that a field holds is under `called by`.
+
+Rebuild `graphify` and `graphify-mcp` together. One built before field uses were recorded can't
+read a graph that has them: the CLI stops with an error, and an MCP server that is already
+running goes on answering from the graph it read before, without saying so.
+
+On vlang `7dc3dea9bc`, V's own compiler named the same field for 430 of the 431 sampled uses it
+answered for (`bin/sample-accuracy.vsh -kind fields -n 500`); the other line uses two fields of
+that name, and the graph has both. Field uses make that tree's `graph.json` about a quarter
+larger.
+
+`reads` and `writes` edges are in `graph.json`, but `path`, `query`, `neighbors`,
+`communities` and `export` leave them out. A graph extracted before they were recorded shows
+none of these lines until it is extracted again.
 
 Build and register it with the client you use. The binary name gets an
 `.exe` suffix on Windows only; the rest of this doc omits it.
@@ -866,6 +897,7 @@ declaration too (`i.str()` on an int, whose `str` is builtin's), so silence is n
 ```
 v run bin/sample-accuracy.vsh S:\graph_data\vlang                  # 1000 sites, seed 20261110
 v run bin/sample-accuracy.vsh <graph> -kind references             # 1000 inferred reference edges
+v run bin/sample-accuracy.vsh <graph> -kind fields                 # 1000 fields read or changed
 v run bin/sample-accuracy.vsh <graph> -kind missing-references     # 1000 type names in bodies
 v run bin/sample-accuracy.vsh <graph> -kind missing-calls          # 1000 calls in bodies
 v run bin/sample-accuracy.vsh <graph> -provenance extracted        # 1000 extracted call sites
@@ -915,6 +947,12 @@ comes first; left open to the end of the file with nothing after it (a quote in 
 `/* */` comment), it ends at the last `}` alone at its own indentation. A
 function's `end_line` in the graph is the line of the `{` that opens its body, not
 its last line.
+
+With `-kind fields` the unit is one line of a `reads` or `writes` edge, asked wherever the field's
+name is on it. Whether the use changes the field is not checked, as V3 only says which field it
+is. Two fields of one name on a line (`name: other.name`) can each be right while V3 answers for
+one, which makes the other `extra`. A field a literal sets without its name (`Point{1, 2}`) is
+`name-not-on-line`.
 
 `-self-test` points each edge at another declaration of its name (a function or
 method for a call, one of the target's kind for a reference). V3's answers do not

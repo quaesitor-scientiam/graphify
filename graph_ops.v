@@ -18,6 +18,7 @@ pub mut:
 	by_name map[string][]string // short name -> distinct ids
 	adj     map[string][]string // undirected neighbor ids
 	edges   []Edge              // edges with `to` resolved to an id where possible
+	uses    []Edge              // field uses, which only explain reads (see Edge.is_field_use)
 	// the library declarations the project reaches (Graph.library), and the edges
 	// into them: they label edges in explain and answer get_body, but join no
 	// traversal, ranking or name resolution, which stay the project's
@@ -119,6 +120,12 @@ fn (g Graph) build_index() Index {
 		}
 	}
 	for e in g.edges {
+		if e.is_field_use() {
+			if idx.keeps_use(e) {
+				idx.uses << e
+			}
+			continue
+		}
 		if e.to in idx.lib_by_id && idx.has(e.from) {
 			idx.lib_edges << e
 			continue
@@ -1544,6 +1551,9 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 	}
 	if called_by.labels.len > 0 {
 		out << 'called by     : ${capped(called_by.items())}'
+	}
+	if s.kind == .field {
+		out << g.explain_uses(idx, s, uncertain, called_by.labels.len > 0)
 	}
 	if any_field {
 		out << '  ^ [field] = a call through the fn that field holds, not a call of a method'

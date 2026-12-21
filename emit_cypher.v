@@ -84,5 +84,7 @@ fn cypher_rel_type(k EdgeKind) string {
 		.implements { 'IMPLEMENTS' }
 		.embeds { 'EMBEDS' }
 		.references { 'REFERENCES' }
+		.reads { 'READS' }
+		.writes { 'WRITES' }
 	}
 }
