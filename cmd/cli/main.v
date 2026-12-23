@@ -26,6 +26,12 @@ usage:
   graphify diff    <old.json> <new.json>   list symbols in <old> missing from <new>,
                                             grouped by file and why (parse failure,
                                             stale cache, or a genuine change)
+  graphify pr <number> [--remove]          graph a pull request of the project the
+                                            working directory is in, and the point it
+                                            branched from, and list the declarations
+                                            it adds, changes and removes with their
+                                            callers (needs gh and a store); --remove
+                                            deletes what it made
 
 query options:
   --budget <n>   token budget for the result (default 2000)
@@ -108,6 +114,9 @@ fn main() {
 		}
 		'diff' {
 			cmd_diff(rest)
+		}
+		'pr' {
+			cmd_pr(rest)
 		}
 		'_parse-batch' {
 			cmd_parse_batch(rest)
