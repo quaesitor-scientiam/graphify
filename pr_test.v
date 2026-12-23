@@ -44,7 +44,11 @@ fn changes_between(before map[string]string, after map[string]string) []string {
 	return out
 }
 
-const pr_before = 'module m
+// pr_before is read with LF line ends however git checked this file out: the tests
+// below replace its `\n`.
+const pr_before = pr_before_raw.replace('\r\n', '\n')
+
+const pr_before_raw = 'module m
 
 // Doc of f.
 pub fn f() int {
@@ -460,6 +464,37 @@ fn test_removing_takes_the_graph_of_a_worktree_deleted_by_hand() {
 	os.rmdir_all(wt)!
 	pr_remove(clone, dir, 7, '', stores)!
 	assert !os.exists(store) && !os.exists(dir)
+}
+
+fn test_removing_finds_the_graph_of_a_deleted_worktree_under_a_link() {
+	tmp := pr_temp_dir()
+	via := os.join_path(tmp, 'via')
+	defer {
+		// the link first, so that nothing is removed through it
+		$if windows {
+			os.rmdir(via) or {}
+		} $else {
+			os.rm(via) or {}
+		}
+		os.rmdir_all(tmp) or {}
+	}
+	_, clone, _, head := pr_repos(tmp)
+	pr_fetch(clone, 7, [head])!
+	real := os.join_path(tmp, 'real')
+	os.mkdir_all(real)!
+	pr_link(via, real)
+	// the folders of the request are reached through a link: the macOS CI run failed
+	// the test above that has none, with a temp folder that is one
+	dir := os.join_path(via, 'pr', '7')
+	stores := os.join_path(tmp, 'stores')
+	wt := os.join_path(dir, 'head')
+	pr_checkout(clone, wt, head)!
+	// the graph is named after the folder as it is while it is there
+	store := worktree_store(stores, wt)
+	os.mkdir_all(store)!
+	os.rmdir_all(wt)!
+	pr_remove(clone, dir, 7, '', stores)!
+	assert !os.exists(store), store
 }
 
 fn pr_symbol(id string, file string, line int) Symbol {

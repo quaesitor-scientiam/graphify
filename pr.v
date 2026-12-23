@@ -411,9 +411,13 @@ pub fn pr_remove(repo string, dir string, number int, sub string, stores string)
 			return error('${link} is a link, which removing the worktree could delete through; nothing was removed')
 		}
 	}
-	// a worktree deleted by hand still has its graph
-	for wt in both {
-		store := worktree_store(stores, if sub == '' { wt } else { os.join_path(wt, sub) })
+	// a worktree deleted by hand still has its graph. A folder that is gone is not
+	// resolved through a link above it, so the graph, named after the folder as it
+	// was, is found from `dir`, which is there.
+	real_dir := os.real_path(dir)
+	for i, wt in both {
+		place := os.join_path(real_dir, ['head', 'base'][i])
+		store := worktree_store(stores, if sub == '' { place } else { os.join_path(place, sub) })
 		if wt in worktrees {
 			git_do(repo, 'worktree', 'remove', '--force', wt)!
 		}
