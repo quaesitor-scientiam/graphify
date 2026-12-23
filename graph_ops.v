@@ -1853,9 +1853,15 @@ fn decl_end(lines []string, s Symbol, siblings []Symbol) int {
 		// of it; reading on to the next declaration would serve the blank lines
 		// and doc comment in between.
 		header_end := if s.end_line > s.line { s.end_line } else { s.line }
-		if header_end >= 1 && header_end <= lines.len
-			&& !lines[header_end - 1].all_before('//').contains('{') {
-			end = header_end
+		if header_end >= 1 && header_end <= lines.len {
+			code := lines[header_end - 1].all_before('//').trim_space()
+			// no body, or one that closes on the line that opens it
+			if !code.contains('{')
+				|| (code.ends_with('}') && code.count('{') == code.count('}')) {
+				end = header_end
+			} else {
+				end = 0 // a header of several lines: its end_line is no end
+			}
 		}
 	}
 	if end == 0 {

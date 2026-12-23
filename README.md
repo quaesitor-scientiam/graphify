@@ -446,6 +446,24 @@ as complete:
   extracted again first when the worktree has changed since. When that fails,
   the graph extracted before answers, as the MCP server serves it.
 
+**Pull requests.** `graphify pr <number>`, run in a project of the store whose
+origin is on GitHub, fetches the pull request, checks out its head and the commit
+it branched from in worktrees under the user's cache directory (`graphify/pr`),
+extracts both, and lists the declarations added, changed and removed, with the
+direct callers of the changed and removed ones. It prints the two folders, which
+the MCP tools take as `folder`. It needs `gh`, signed in. Only `.v` files are
+compared, each declaration by its own text, its doc comment and attributes
+included, so one moved within its module without an edit is not listed (one moved
+to another module is listed as removed and added), nor is one that only uses a
+changed constant or type. Where the request branched
+comes from GitHub's list of its commits, so a merged one, or one whose base
+branch is gone, is compared too; GitHub lists at most 250, and a larger request
+is refused. A second run on a pull request another run is working on stops with
+a message. No hook runs and nothing of the pull request is
+compiled or run. `graphify pr <number> --remove` deletes the worktrees and their
+graphs; nothing is removed on its own. For vlang a first run takes about a minute
+and 1.3 GB, a repeat about ten seconds.
+
 Resolution order: `--graph` > `GRAPHIFY_GRAPH` > `GRAPHIFY_STORE` (the project
 holding the cwd, or of a worktree of one) > `./graphify-out`.
 
