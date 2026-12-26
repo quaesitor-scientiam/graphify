@@ -47,6 +47,7 @@ pub fn (g Graph) emit_graphml() string {
 			prov := match e.provenance {
 				.inferred { 'inferred' }
 				.comptime { 'comptime' }
+				.lowered { 'lowered' }
 				else { 'extracted' }
 			}
 			sb << '      <data key="e_prov">${prov}</data>'

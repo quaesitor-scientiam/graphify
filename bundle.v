@@ -263,7 +263,7 @@ pub fn (g Graph) report() string {
 	}
 	b << ''
 	b << '## Edges by provenance'
-	b << '`extracted` = unique name or (calls only) a parser-typed receiver; `inferred` = picked among several real candidates by the inferred receiver type or by locality/visibility; `built-in` = a primitive type such as `int`, which has no declaration to resolve to; `library` = a declaration in a module the project imports from vlib or ~/.vmodules, outside its tree; `external` = a call to a `C.` or `JS.` function, or a `C.` or `JS.` type that nothing in the program declares, or that several modules declare, none of them the module of the referencing code or one it imports; `undeclared` = a call with no declaration to resolve to, of a function value or a method V provides itself (`thread.wait()`); `comptime` = one of the methods a call on `x.\$(field.name)` in a `\$for field in T.fields` loop reaches, one edge per field type; `unresolved` = name stayed ambiguous or unknown.'
+	b << '`extracted` = unique name or (calls only) a parser-typed receiver; `inferred` = picked among several real candidates by the inferred receiver type or by locality/visibility; `built-in` = a primitive type such as `int`, which has no declaration to resolve to; `library` = a declaration in a module the project imports from vlib or ~/.vmodules, outside its tree; `external` = a call to a `C.` or `JS.` function, or a `C.` or `JS.` type that nothing in the program declares, or that several modules declare, none of them the module of the referencing code or one it imports; `undeclared` = a call with no declaration to resolve to, of a function value or a method V provides itself (`thread.wait()`); `comptime` = one of the methods a call on `x.\$(field.name)` in a `\$for field in T.fields` loop reaches, one edge per field type; `lowered` = a call the source never writes: slice syntax, `a[1..]`, which V lowers to `array.slice` (`string.substr` for a string); `unresolved` = name stayed ambiguous or unknown.'
 	b << '- calls: ${calls_prov.str()}'
 	b << '- references: ${refs_prov.str()}'
 	b << '- embeds: ${embeds_prov.str()}'
@@ -360,6 +360,7 @@ mut:
 	extracted  int
 	inferred   int
 	comptime   int // one field type's method of a call in a field loop, see EdgeProvenance
+	lowered    int // slice syntax, a call the source never writes, see EdgeProvenance
 	builtin    int // a primitive type name, see builtin_type_names
 	library    int // a declaration in the library, Graph.library
 	external   int // a call to a `C.` or `JS.` function, or a `C.` or `JS.` type undeclared (host_type_ref)
@@ -373,7 +374,8 @@ fn (c ProvCounts) str() string {
 	external := if c.external > 0 { ', external ${c.external}' } else { '' }
 	undeclared := if c.undeclared > 0 { ', undeclared ${c.undeclared}' } else { '' }
 	comptime := if c.comptime > 0 { ', comptime ${c.comptime}' } else { '' }
-	return 'extracted ${c.extracted}, inferred ${c.inferred}${comptime}${library}${builtin}${external}${undeclared}, unresolved ${c.unresolved}'
+	lowered := if c.lowered > 0 { ', lowered ${c.lowered}' } else { '' }
+	return 'extracted ${c.extracted}, inferred ${c.inferred}${comptime}${lowered}${library}${builtin}${external}${undeclared}, unresolved ${c.unresolved}'
 }
 
 // builtin_type_names are V's primitive types. Unlike `string`, `array` and
@@ -388,7 +390,8 @@ const builtin_type_names = ['bool', 'i8', 'i16', 'int', 'i32', 'i64', 'i128', 'u
 // was resolved. provenance only means something once `to` is a real symbol
 // id — an edge resolve_edges never pinned down keeps the zero-value
 // `extracted` it was never actually given, so resolution is checked first or
-// an unresolved edge would read as unearned confidence. An undeclared edge resolved to
+// an unresolved edge would read as unearned confidence. A `lowered` edge is counted as
+// its own kind, and no other. An undeclared edge resolved to
 // nothing even when a symbol has its name as id: `C.foo` bound only in a test file that
 // the call is not in.
 fn count_provenance(idx Index, edges []Edge, kind EdgeKind) ProvCounts {
@@ -424,6 +427,8 @@ fn count_provenance(idx Index, edges []Edge, kind EdgeKind) ProvCounts {
 			c.inferred++
 		} else if e.provenance == .comptime {
 			c.comptime++
+		} else if e.provenance == .lowered {
+			c.lowered++
 		} else {
 			c.extracted++
 		}

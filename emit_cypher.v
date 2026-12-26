@@ -37,6 +37,7 @@ pub fn (g Graph) emit_cypher() string {
 			prov := match e.provenance {
 				.inferred { 'inferred' }
 				.comptime { 'comptime' }
+				.lowered { 'lowered' }
 				else { 'extracted' }
 			}
 			props = ' {provenance: ${cypher_str(prov)}}'
