@@ -146,6 +146,8 @@ fn extract_v3(path string, src string, rel string, real_path string) FileResult 
 	// parser still reports it as unsupported by the backend, so which files are
 	// flagged would depend on the host's architecture.
 	prefs.supports_inline_asm = true
+	// Explicit lifetimes, `&'a T`, are an error to the scanner without this define.
+	prefs.user_defines << 'ownership'
 	mut p := parser.Parser.new(prefs)
 	a := p.parse_file(path)
 	// errors carry no severity text; warnings and notices say so
