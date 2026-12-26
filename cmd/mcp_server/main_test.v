@@ -627,26 +627,69 @@ fn stamp_race_fixture(dir string) (string, string) {
 }
 
 // publish_after puts `next` in place of `published` after 200 ms, as an extract
-// publishes a graph (graphify.atomic_replace, which this module cannot call). On
-// Windows os.rename does not replace a file, and the old one cannot be removed while
-// new_app has it open, so the removal is tried again: the new graph lands once
-// new_app has read the file, while it decodes what it read.
+// publishes a graph, with graphify.atomic_replace: one step, in which a reader finds the
+// old graph or the new one and never none. On Windows it waits for new_app to close the
+// file, so the new graph lands once new_app has read it, while it decodes what it read.
+// (Removing the file and then renaming the new one in leaves a gap in which new_app
+// fails to open it: see the test below.)
 fn publish_after(next string, published string) {
 	time.sleep(200 * time.millisecond)
-	$if windows {
-		deadline := time.now().add(30 * time.second)
-		for {
-			os.rm(published) or {
-				if time.now() < deadline {
-					time.sleep(10 * time.millisecond)
-					continue
-				}
-				panic(err)
-			}
-			break
-		}
+	publish_now(next, published)
+}
+
+// publish_now is the publish itself, without the wait.
+fn publish_now(next string, published string) {
+	graphify.atomic_replace(next, published) or { panic(err) }
+}
+
+// A reader of the graph must never find it missing while a graph is published over it: a
+// removal followed by a rename leaves a gap in which a reader (new_app, in the two tests
+// below) fails with "failed to open file; code: 2".
+fn test_publishing_a_graph_never_leaves_it_missing_for_a_reader() {
+	dir := os.join_path(os.real_path(os.temp_dir()), 'gf publish gap ${os.getpid()} ${time.now().unix_micro()}')
+	os.mkdir(dir, mode: 0o700) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
 	}
-	os.rename(next, published) or { panic(err) }
+	published := os.join_path(dir, 'graph.json')
+	os.write_file(published, 'old') or { panic(err) }
+	stop := chan bool{cap: 1}
+	missing := chan int{cap: 1}
+	reader := spawn fn [published, stop, missing] () {
+		mut gone := 0
+		for {
+			select {
+				_ := <-stop {
+					missing <- gone
+					return
+				}
+				else {
+				}
+			}
+			os.read_file(published) or {
+				// code 2 is "not found", the failure this test is about. A read can also fail
+				// while the move itself is under way, with another code (13 on Windows): not
+				// counted here
+				if err.code() == 2 {
+					gone++
+				}
+				''
+			}
+			// without this pause, 9 of 48 runs on a busy machine (6 at once, Windows) failed:
+			// the move gave up after its 2 s wait ("MoveFileEx, error 5")
+			time.sleep(time.millisecond)
+		}
+	}()
+	for i in 0 .. 150 {
+		next := os.join_path(dir, 'next${i}')
+		os.write_file(next, 'new ${i}') or { panic(err) }
+		publish_now(next, published)
+	}
+	stop <- true
+	reader.wait()
+	gone := <-missing
+	assert gone == 0, 'a reader found the published graph missing ${gone} times'
+	assert (os.read_file(published) or { panic(err) }) == 'new 149'
 }
 
 // assert_served_next asserts that `app` was made from the graph from before
