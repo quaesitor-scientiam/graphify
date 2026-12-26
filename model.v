@@ -49,13 +49,16 @@ pub enum EdgeKind {
 // `comptime` marks one of the edges of a call on `x.$(field.name)` in a
 // `$for field in T.fields` loop: each iteration is another field, so the call
 // is linked to the method on every field type the loop reaches, one edge each
-// (see field_any_ids). It is appended last, so the values before it keep the
+// (see field_any_ids). `lowered` marks a call the source never writes: slice
+// syntax, `a[1..]`, which V lowers to a call of `array.slice`, or `s[1..]` to one of
+// `string.substr`. Each is appended last, so the values before it keep the
 // numbers graph.json and the cache store.
 pub enum EdgeProvenance {
 	extracted
 	inferred
 	undeclared
 	comptime
+	lowered
 }
 
 // Symbol is one node in the graph: a single declaration.

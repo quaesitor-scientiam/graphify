@@ -215,6 +215,25 @@ fn (mut inf Infer) infer_call(e Edge) ?CallResolution {
 	return resolve_const_callee(e, inf.const_calls, inf.site_of, inf.imports_of, inf.scope_of)
 }
 
+// lowered_slice is the id of the method V lowers the slice syntax of `e` to, `e` being the
+// call record_lowered made: `array.slice` for an array, a fixed array or an alias of one, and
+// `string.substr` for a string. none when the receiver's type is not known to be one of them:
+// a slice of any other type calls no method that the type declares under that name, and a
+// receiver of no known type calls none at all.
+fn (mut inf Infer) lowered_slice(e Edge) ?string {
+	t := inf.receiver(e)?
+	u := inf.unalias(t, e.file)
+	text := bare_type(u.text)
+	name := if text == 'string' {
+		'substr'
+	} else if text.starts_with('[') {
+		'slice'
+	} else {
+		return none
+	}
+	return inf.method_on(u, name, e.file, 0)
+}
+
 // function_in_scope reports whether a plain call may be a function the caller can see: one of
 // builtin or of its own module, as far as it sees it, one of a `module main` or `module builtin` file
 // of its directory, unless the caller is a test built alone, or in a method, a method of its receiver. The `module main` files may be

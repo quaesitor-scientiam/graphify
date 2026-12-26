@@ -2839,6 +2839,12 @@ fn (mut f V3File) walk(id flat.NodeId, ctx V3CallCtx, mut edges []Edge, mut seen
 				return ctx
 			}
 		}
+		.index {
+			// `a[1..]` is a call V lowers to `array.slice`, which the source does not write
+			if n.value_text() == 'range' && kids.len > 0 {
+				f.record_lowered(kids[0], id, ctx, mut edges, mut seen)
+			}
+		}
 		.assert_stmt {
 			// `assert x is T`: what follows sees `x` as a T, as V3 narrows it
 			// (apply_post_assert_smartcasts); the message runs where the check failed
@@ -4504,7 +4510,8 @@ fn (ctx V3CallCtx) site_build() string {
 // record_call adds one `calls` edge per distinct callee in a body (see
 // callee). A method call carries its receiver's type when the code writes it
 // (recv_type), and otherwise the recipe for working it out (recv_recipe), so
-// `a.len()` and `b.len()` on different types are separate edges.
+// `a.len()` and `b.len()` on different types are separate edges. The edge itself is
+// made by add_call_edge, which record_lowered shares for the call a slice makes.
 fn (mut f V3File) record_call(callee_id flat.NodeId, args []flat.NodeId, ctx V3CallCtx, mut edges []Edge, mut seen map[string]bool) {
 	name, is_method, target_id := f.callee(callee_id, ctx)
 	mut rt := ''
@@ -4520,6 +4527,36 @@ fn (mut f V3File) record_call(callee_id flat.NodeId, args []flat.NodeId, ctx V3C
 	}
 	// `f()` where `f` is a variable or parameter calls a function value
 	value_call := !is_method && name in ctx.vars
+	// a call keeps its argument recipes, one site at a time, since a generic callee's type
+	// parameters come from every call site, a method's own (`encode[T](val T)`) as a free
+	// function's; a repeat call merges into the edge its first call made. Each site starts with
+	// `at:` and the offset of its callee, so a bound result can find the site of its own call
+	site := 'at:${f.node(callee_id).pos.offset}' + arg_site_end + f.type_arg_site(callee_id) +
+		f.arg_site(args, ctx)
+	f.add_call_edge(name, is_method, rt, recipe, value_call, site, f.node(callee_id).pos.offset,
+		ctx, mut edges, mut seen)
+}
+
+// lowered_slice is the name of the call that slice syntax, `a[1..]`, makes. V lowers the
+// slice to `array.slice`, or to `string.substr` for a string, and the walk cannot tell the
+// two apart, so resolve_edges names the method from the receiver's type (Infer.lowered_slice)
+// and drops the edge when it has none. The name is never an id of the graph.
+const lowered_slice = '__slice'
+
+// record_lowered records the call that the slice `slice_id` makes on `recv_id`, the value it
+// slices, as a method call of `lowered_slice`. It is one edge per receiver, as a written call's
+// is (see add_call_edge).
+fn (mut f V3File) record_lowered(recv_id flat.NodeId, slice_id flat.NodeId, ctx V3CallCtx, mut edges []Edge, mut seen map[string]bool) {
+	rt, recipe := f.receiver_of(recv_id, ctx)
+	offset := f.node(slice_id).pos.offset
+	f.add_call_edge(lowered_slice, true, rt, recipe, false, 'at:${offset}' + arg_site_end,
+		offset, ctx, mut edges, mut seen)
+}
+
+// add_call_edge adds the call of `name` at `offset`, made from `ctx`, as an edge from the
+// enclosing declaration, or a site of the edge that an earlier call of the same name, receiver
+// and guards made. `site` is the call's own entry in the edge's arg_sites.
+fn (mut f V3File) add_call_edge(name string, is_method bool, rt string, recipe string, value_call bool, site string, offset i32, ctx V3CallCtx, mut edges []Edge, mut seen map[string]bool) {
 	// a method call keeps the comptime conditions it is under (see guarded), so calls
 	// under different ones are different edges; so does a static call on a type parameter,
 	// `T.parse()`, which reaches each instance's static (see expand_edges)
@@ -4531,13 +4568,7 @@ fn (mut f V3File) record_call(callee_id flat.NodeId, args []flat.NodeId, ctx V3C
 	}
 	key := '${name}\x00${rt}\x00${recipe}\x00${value_call}\x00${guards}'
 	build := ctx.site_build()
-	// a call keeps its argument recipes, one site at a time, since a generic callee's type
-	// parameters come from every call site, a method's own (`encode[T](val T)`) as a free
-	// function's; a repeat call merges into the edge its first call made. Each site starts with
-	// `at:` and the offset of its callee, so a bound result can find the site of its own call
-	site := 'at:${f.node(callee_id).pos.offset}' + arg_site_end + f.type_arg_site(callee_id) +
-		f.arg_site(args, ctx)
-	line := f.line_of(f.node(callee_id).pos.offset)
+	line := f.line_of(offset)
 	if key in seen {
 		add_call_site(mut edges, ctx.from, name, rt, recipe, value_call, guards, site, line, build)
 		return

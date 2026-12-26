@@ -1753,7 +1753,14 @@ fn resolve_edges(mut g Graph) {
 	// record_call keeps one edge per callee and receiver, so two raw edges
 	// can resolve to the same declaration; keep one, `extracted` if either is
 	mut seen_call := map[string]int{}
+	// the calls slice syntax makes wait for the loop, so that a call the source writes of the
+	// same method, whichever comes first, is the edge they join (see below)
+	mut lowered_calls := []Edge{}
 	for raw in g.edges {
+		if raw.kind == .calls && raw.is_method && raw.to == lowered_slice {
+			lowered_calls << raw
+			continue
+		}
 		if raw.is_field_use() {
 			for e in inf.resolve_field_use(raw) {
 				key := '${e.kind}\x00${e.provenance}\x00${e.from}\x00${e.to}'
@@ -2137,6 +2144,29 @@ fn resolve_edges(mut g Graph) {
 			}
 		}
 		resolved.push(e)
+	}
+	// a slice, `a[1..]`, calls the method V lowers it to: the edge of a call the source
+	// writes of that method when there is one (its provenance stands), and else its own,
+	// `lowered`. A receiver of no known type, or none the slice lowers a call for, has none
+	for e in lowered_calls {
+		id := inf.lowered_slice(e) or { continue }
+		key := '${e.from}\x00${id}'
+		if at := seen_call[key] {
+			resolved.add_lines(at, e)
+			continue
+		}
+		seen_call[key] = resolved.len
+		resolved.push(Edge{
+			from:       e.from
+			to:         id
+			kind:       .calls
+			is_method:  true
+			provenance: .lowered
+			file:       e.file
+			arg_sites:  e.arg_sites
+			lines:      e.lines
+			build:      e.build
+		})
 	}
 	// a method call on a type parameter is linked to the methods of the types its
 	// generic function, or its generic struct, is instantiated with (generics.v); only

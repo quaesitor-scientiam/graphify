@@ -1491,6 +1491,7 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 	mut embeds := []string{}
 	mut any_inferred := false
 	mut any_comptime := false
+	mut any_lowered := false
 	mut any_field := false
 	for e in idx.edges_of(id) {
 		if e.from == id {
@@ -1501,6 +1502,7 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 						e.build)
 					any_inferred = any_inferred || e.provenance == .inferred
 					any_comptime = any_comptime || e.provenance == .comptime
+					any_lowered = any_lowered || e.provenance == .lowered
 					any_field = any_field || fmark != ''
 				}
 				.defines { defines << label(idx, e.to) }
@@ -1521,6 +1523,7 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 					called_by.add(label(idx, e.from) + prov_suffix(e.provenance), e.lines, e.build)
 					any_inferred = any_inferred || e.provenance == .inferred
 					any_comptime = any_comptime || e.provenance == .comptime
+					any_lowered = any_lowered || e.provenance == .lowered
 				}
 				.defines { defined_in << label(idx, e.from) }
 				.references {
@@ -1563,6 +1566,9 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 	}
 	if any_comptime {
 		out << '  ^ [comptime] = a call on `x.\$(field.name)` in a `\$for field in T.fields` loop, linked to the method on each field type the loop reaches'
+	}
+	if any_lowered {
+		out << '  ^ [lowered] = slice syntax, `a[1..]`, which V lowers to a call of `array.slice` (`string.substr` for a string); the source writes no call'
 	}
 	// A call whose name matches several declarations cannot be attributed to
 	// one of them, so index() drops it and the `called by` line above silently
@@ -1692,12 +1698,14 @@ fn field_mark(idx Index, id string) string {
 
 // prov_suffix marks a resolved `calls` edge that resolve_callee had to
 // disambiguate among several real candidates, rather than one whose name was
-// unambiguous outright, and one of the edges of a call in a field loop, which
-// reaches each field type's method (see EdgeProvenance).
+// unambiguous outright, one of the edges of a call in a field loop, which
+// reaches each field type's method, and a call that slice syntax makes and the
+// source does not write (see EdgeProvenance).
 fn prov_suffix(p EdgeProvenance) string {
 	return match p {
 		.inferred { ' [inferred]' }
 		.comptime { ' [comptime]' }
+		.lowered { ' [lowered]' }
 		else { '' }
 	}
 }
