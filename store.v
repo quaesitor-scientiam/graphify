@@ -154,7 +154,7 @@ const replace_wait = 2 * time.second
 // something else that gives one of them (a read-only `dst`) fails that much
 // later. A program that inherits the open file from a reader has it open for as
 // long as it runs, which no wait is long enough for: see read_graph_file.
-fn atomic_replace(src string, dst string) ! {
+pub fn atomic_replace(src string, dst string) ! {
 	$if windows {
 		wide_src := src.to_wide()
 		wide_dst := dst.to_wide()
