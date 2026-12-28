@@ -26,6 +26,8 @@ fn layered_file(file string) bool {
 // after its own, so a traversal goes on into vglyph as into vlib. The library section
 // keeps a vlib id base doesn't have. `base` must not be changed while the layered
 // graph is used: the layer shares its symbols, edges and index.
+// A module's declaration of a C function or type alias that the project or vlib declares
+// too resolves nothing: it is kept aside, to be listed (Base.bindings).
 pub fn layer_graph(project Graph, base Graph) Graph {
 	// a copy of base's header, which shares base's arrays, maps and kept index
 	mut under := &Graph{
@@ -55,8 +57,13 @@ pub fn layer_graph(project Graph, base Graph) Graph {
 	}
 	out.library.roots = project.library.roots.clone()
 	mut modules := map[string]bool{}
+	mut bindings := []Symbol{}
 	for s in project.library.symbols {
 		if s.id in own || layered(s.id) {
+			// a module's C declaration is listed with the one that shadows it
+			if s.file.starts_with(lib_vmodules_prefix) && is_binding(s) {
+				bindings << s
+			}
 			continue
 		}
 		if s.file.starts_with(lib_vmodules_prefix) {
@@ -80,10 +87,11 @@ pub fn layer_graph(project Graph, base Graph) Graph {
 		out.edges << e
 	}
 	out.base = Base{
-		root:  base.root
-		under: under
-		own:   project.symbols.len
-		mods:  modules
+		root:     base.root
+		under:    under
+		own:      project.symbols.len
+		mods:     modules
+		bindings: bindings
 	}
 	return out
 }

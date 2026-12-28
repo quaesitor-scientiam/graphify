@@ -511,10 +511,16 @@ same server works with both Claude Code and Codex:
 | --- | --- |
 | `overview` | body-less skeleton map of the whole codebase |
 | `query_graph(text, budget?, dfs?)` | token-bounded traversal from the symbols that match every word of `text` (in name, signature, file or doc), best first |
-| `get_node(node)` | a symbol + its relationships (defines, references, embeds, calls), each with file:line; a field also with who reads it and who changes it ([Field uses](#field-uses)); a call also with the lines it is made on; for a declaration only some builds compile, their condition (`[$if use_openssl ?]`) and the other builds' declarations of it; for a call made only inside a `$if`, its condition (`at line 39 [$if linux]`); a call through a fn-typed field, `[field]` (`on_running (vlib/net/http/server.v:64) [field]`), as it isn't a method call |
-| `get_body(node)` | the source of ONE declaration by name (instead of reading its file); notes when that file has changed since the graph was built |
+| `get_node(node)` | a symbol + its relationships (defines, references, embeds, calls), each with file:line; a field also with who reads it and who changes it ([Field uses](#field-uses)); a call also with the lines it is made on; for a declaration only some builds compile, their condition (`[$if use_openssl ?]`) and the other builds' declarations of it; for a `C.` function, or `type C.x = …` alias, that several files declare, every declaration the graph has (`declarations  : 2`, up to 40; a `C.` struct is not one of these), as C has one namespace and no one of them is the callee of every caller (the one at the top is only the one the index picks), and `get_body` returns the source of each; for a call made only inside a `$if`, its condition (`at line 39 [$if linux]`); a call through a fn-typed field, `[field]` (`on_running (vlib/net/http/server.v:64) [field]`), as it isn't a method call |
+| `get_body(node)` | the source of ONE declaration by name (instead of reading its file), or of each declaration of a `C.` function, or `type C.x = …` alias, that several files declare; notes when that file has changed since the graph was built |
 | `get_neighbors(node)` | names of all directly linked symbols |
 | `shortest_path(a, b, routes?)` | how `a` reaches `b`: how many chains of calls lead from `a` to `b` (at most 10 calls longer than the shortest, and none through builds that contradict each other, `use_openssl ?` and `!use_openssl ?`), and the 5 shortest (`routes` for up to 50), those the default build has first, each call with the line it is made on and its `[$if …]` build, each route with the build it needs (or those from `b` to `a`); with none either way, the shortest link through any relation |
+
+When a `main` program declares a `C.` function, or `type C.x = …` alias, that another file declares too,
+or two test files do, the graph gives every declaration an id of its own
+(`C.foo@a.v`), so each call still links to the nearest one. `get_node C.foo` and
+`get_body C.foo` answer for all of them at once, with the callers of every copy;
+`query_graph`, `get_neighbors` and `shortest_path` keep them apart.
 
 A `node` is an id (`net.unix.StreamListener.accept`), a dotted tail of one
 (`StreamListener.accept`, `unix.StreamListener.accept`), a `file:line` inside a

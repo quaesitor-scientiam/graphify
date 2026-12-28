@@ -24682,3 +24682,981 @@ fn test_a_graph_that_cannot_be_written_leaves_no_file_list() {
 	}
 	assert false, 'a graph was written over a folder'
 }
+
+// binding_tree declares `C.probe` in two modules, one of them never imported,
+// `C.probe_t` in both, and `C.once` in one.
+fn binding_tree() map[string]string {
+	return {
+		'amod/amod.v':      'module amod\n\nfn C.probe(x int) int\n\nfn C.once()\n\npub type C.probe_t = int\n\npub fn ping() {}\n'
+		'amod/amod_test.v': 'module amod\n\nfn C.probe(x int) int\n'
+		'zmod/zmod.v':      'module zmod\n\nfn C.probe(x i32) i32\n\npub type C.probe_t = u32\n'
+		'main.v':           'module main\n\nimport amod\n\nfn main() {\n\tamod.ping()\n\tC.probe(1)\n}\n'
+	}
+}
+
+fn test_a_c_binding_several_files_declare_lists_every_declaration() {
+	g := build_graph(Options{ root: write_tree('binding_sites', binding_tree()) })
+	ex := g.explain('C.probe')
+	// the headline is still the last by file order; tests come after the rest
+	assert ex.starts_with('fn probe  (zmod/zmod.v:3)\n'), ex
+	assert ex.contains('declarations  : 3\n  fn C.probe(x int) int  (amod/amod.v:3)\n  fn C.probe(x i32) i32  (zmod/zmod.v:3)\n  fn C.probe(x int) int  (amod/amod_test.v:3)\n'), ex
+	alias := g.explain('C.probe_t')
+	assert alias.contains('declarations  : 2\n'), alias
+	assert alias.contains('(amod/amod.v:7)') && alias.contains('(zmod/zmod.v:5)'), alias
+	// declared once: no list
+	assert !g.explain('C.once').contains('declarations  :'), g.explain('C.once')
+	body := g.get_body('C.probe')
+	assert body == '// amod/amod.v:3-3\nfn C.probe(x int) int\n\n// zmod/zmod.v:3-3\nfn C.probe(x i32) i32\n\n// amod/amod_test.v:3-3\nfn C.probe(x int) int', body
+	assert g.get_body('C.once') == '// amod/amod.v:5-5\nfn C.once()', g.get_body('C.once')
+}
+
+fn test_a_c_binding_list_and_bodies_stop_at_the_cap() {
+	mut files := map[string]string{}
+	for i in 0 .. explain_list_cap + 1 {
+		files['m${i:02}/a.v'] = 'module m${i:02}\n\nfn C.many()\n'
+	}
+	g := build_graph(Options{ root: write_tree('binding_cap', files) })
+	ex := g.explain('C.many')
+	assert ex.contains('declarations  : 41\n'), ex
+	assert ex.contains('\n  fn C.many()  (m39/a.v:3)\n  … (+1 more)'), ex
+	assert !ex.contains('(m40/a.v:3)\n  fn'), ex
+	body := g.get_body('C.many')
+	assert body.count('// m') == explain_list_cap, body
+	assert body.ends_with('… (+1 more): m40/a.v:3'), body
+}
+
+fn test_a_layered_graph_lists_the_c_bindings_of_both_layers_once() {
+	base_root := write_tree('binding_base', {
+		'vlib/os/os.v': 'module os\n\nfn C.shared(x int)\n\nfn C.only_base()\n'
+		'vlib/zz/zz.v': 'module zz\n\nfn C.only_base()\n'
+	})
+	root := write_tree('binding_project', {
+		'proj.v': 'module main\n\nfn C.shared(x i32)\n\nfn main() {\n\tC.shared(1)\n\tC.only_base()\n}\n'
+	})
+	base := build_graph(Options{ root: base_root })
+	mut project := build_graph(Options{ root: root })
+	// the project graph's own copy of a library declaration is no second site
+	project.library = Library{
+		roots:   {
+			'vlib': base_root
+		}
+		symbols: base.symbols.filter(it.id == 'C.only_base')
+	}
+	mut g := layer_graph(project, base)
+	g.cache_index()
+	ex := g.explain('C.shared')
+	assert ex.contains('declarations  : 2\n  fn C.shared(x i32)  (proj.v:3)\n  fn C.shared(x int)  (vlib/os/os.v:3) [library]\n'), ex
+	only := g.explain('C.only_base')
+	assert only.contains('declarations  : 2\n'), only
+	assert only.count('  fn C.only_base()  (vlib/os/os.v:5) [library]') == 1, only
+	assert only.count('  fn C.only_base()  (vlib/zz/zz.v:3) [library]') == 1, only
+	// each is read from its own root
+	body := g.get_body('C.shared')
+	assert body == '// proj.v:3-3\nfn C.shared(x i32)\n\n// vlib/os/os.v:3-3\nfn C.shared(x int)', body
+}
+
+fn test_a_merged_graph_lists_each_sources_c_bindings() {
+	a := build_graph(Options{ root: write_tree('binding_merge_a', binding_tree()) })
+	b := build_graph(Options{
+		root: write_tree('binding_merge_b', {
+			'b.v': 'module b\n\nfn C.probe(x u8)\n'
+		})
+	})
+	g := merge_graphs([a, b], ['a', 'b'])
+	ex := g.explain('a::C.probe')
+	assert ex.contains('declarations  : 3\n'), ex
+	assert !ex.contains('x u8'), ex
+	assert g.get_body('a::C.probe').contains('fn C.probe(x i32) i32'), g.get_body('a::C.probe')
+}
+
+// c_binding_at is a declaration of `C.<name>` on line 3 of `file`.
+fn c_binding_at(name string, file string) Symbol {
+	return Symbol{
+		id:        'C.${name}'
+		name:      name
+		kind:      .function
+		signature: 'fn C.${name}()'
+		file:      file
+		line:      3
+		end_line:  3
+	}
+}
+
+fn test_a_c_binding_only_the_library_declares_is_listed() {
+	root := write_tree('binding_library', {
+		'vlib/a/a.v': 'module a\n\nfn C.lib()\n'
+		'vlib/b/b.v': 'module b\n\nfn C.lib()\n'
+	})
+	mut g := Graph{
+		root:    '/nowhere/proj'
+		library: Library{
+			roots:   {
+				'vlib': root
+			}
+			symbols: [c_binding_at('lib', 'vlib/a/a.v'), c_binding_at('lib', 'vlib/b/b.v'),
+				c_binding_at('other', 'vlib/b/b.v')]
+		}
+	}
+	ex := g.explain('C.lib')
+	assert ex.contains('declarations  : 2\n  fn C.lib()  (vlib/a/a.v:3) [library]\n  fn C.lib()  (vlib/b/b.v:3) [library]'), ex
+	assert g.get_body('C.lib') == '// vlib/a/a.v:3-3 (library)\nfn C.lib()\n\n// vlib/b/b.v:3-3 (library)\nfn C.lib()', g.get_body('C.lib')
+}
+
+fn test_a_layered_graph_lists_the_c_bindings_of_its_modules() {
+	modules := write_tree('binding_vmodules', {
+		'ext/a.v': 'module ext\n\nfn C.ext()\n'
+		'ext/b.v': 'module ext\n\nfn C.ext()\n'
+	})
+	base := build_graph(Options{ root: write_tree('binding_mods_base', {
+		'vlib/os/os.v': 'module os\n'
+	}) })
+	mut g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		library: Library{
+			roots:   {
+				'vmodules': modules
+			}
+			symbols: [c_binding_at('ext', 'vmodules/ext/a.v'),
+				c_binding_at('ext', 'vmodules/ext/b.v')]
+		}
+	}, base)
+	g.cache_index()
+	ex := g.explain('C.ext')
+	assert ex.contains('declarations  : 2\n  fn C.ext()  (vmodules/ext/a.v:3) [library]\n  fn C.ext()  (vmodules/ext/b.v:3) [library]'), ex
+	assert g.get_body('C.ext') == '// vmodules/ext/a.v:3-3 (library)\nfn C.ext()\n\n// vmodules/ext/b.v:3-3 (library)\nfn C.ext()', g.get_body('C.ext')
+}
+
+fn test_a_c_binding_list_has_each_declarations_build_and_only_bindings() {
+	g := build_graph(Options{ root: write_tree('binding_build', {
+		'a/a.v':      'module a\n\n\$if debug ? {\n\tfn C.built()\n}\n'
+		'b/b.v':      'module b\n\nfn C.built()\n'
+		// a folder named C gives V names the ids a binding would have
+		'C/x/x_nix.v':     'module x\n\npub fn yes() {}\n'
+		'C/x/x_windows.v': 'module x\n\npub fn yes() {}\n'
+		// the module `C.x` has the id of this binding
+		'p/p.v':           'module p\n\nfn C.x()\n'
+		'q/q.v':           'module q\n\nfn C.x()\n'
+	}) })
+	built := g.explain('C.built')
+	assert built.contains('  fn C.built()  (a/a.v:4) [\$if debug ?]\n'), built
+	dir := g.explain_id('C.x.yes', false)
+	assert !dir.contains('declarations  :'), dir
+	mixed := g.explain_id('C.x', false)
+	assert mixed.contains('declarations  : 2\n  fn C.x()  (p/p.v:3)\n  fn C.x()  (q/q.v:3)\n'), mixed
+}
+
+fn test_a_layered_graph_lists_the_projects_copy_of_a_vlib_file_once() {
+	files := {
+		'vlib/os/os.v': 'module os\n\nfn C.copied(x int)\n'
+		'vlib/zz/zz.v': 'module zz\n\nfn C.copied(x int)\n'
+	}
+	base := build_graph(Options{ root: write_tree('binding_copy_base', files) })
+	// a project that holds its own copy of one of those files: another clone of V
+	mut g := layer_graph(build_graph(Options{
+		root: write_tree('binding_copy_project', {
+			'vlib/os/os.v': 'module os\n\nfn C.copied(x i32)\n'
+		})
+	}), base)
+	g.cache_index()
+	ex := g.explain('C.copied')
+	assert ex.contains('declarations  : 2\n  fn C.copied(x i32)  (vlib/os/os.v:3)\n  fn C.copied(x int)  (vlib/zz/zz.v:3) [library]'), ex
+	assert g.get_body('C.copied') == '// vlib/os/os.v:3-3\nfn C.copied(x i32)\n\n// vlib/zz/zz.v:3-3\nfn C.copied(x int)', g.get_body('C.copied')
+}
+
+fn test_a_layered_graph_leaves_a_file_the_project_has_to_the_projects_copy() {
+	base := build_graph(Options{
+		root: write_tree('binding_gone_base', {
+			'vlib/os/os.v': 'module os\n\nfn C.gone()\n'
+			'vlib/aa/aa.v': 'module aa\n\nfn C.gone()\n'
+			'vlib/zz/zz.v': 'module zz\n\nfn C.gone()\n'
+		})
+	})
+	mut g := layer_graph(build_graph(Options{
+		root: write_tree('binding_gone_project', {
+			'vlib/os/os.v': 'module os\n\npub fn left() {}\n'
+			'p.v':          'module main\n\nfn C.gone()\n'
+		})
+	}), base)
+	g.cache_index()
+	ex := g.explain('C.gone')
+	assert ex.contains('declarations  : 3\n'), ex
+	assert !ex.contains('(vlib/os/os.v:3)'), ex
+}
+
+fn test_a_layered_graph_gives_a_c_alias_body_that_ends_before_a_shadowed_declaration() {
+	base := build_graph(Options{
+		root: write_tree('binding_alias_base', {
+			'vlib/os/os.v': 'module os\n\npub type C.a = int\nfn C.b()\n'
+		})
+	})
+	mut g := layer_graph(build_graph(Options{
+		root: write_tree('binding_alias_project', {
+			'proj.v': 'module main\n\npub type C.a = i8\nfn C.b()\n'
+		})
+	}), base)
+	g.cache_index()
+	assert g.get_body('C.a') == '// proj.v:3-3\npub type C.a = i8\n\n// vlib/os/os.v:3-3\npub type C.a = int', g.get_body('C.a')
+}
+
+fn test_a_layered_graph_lists_only_that_c_bindings_declarations_in_graph_order() {
+	base := build_graph(Options{
+		root: write_tree('binding_order_base', {
+			'vlib/aa/aa.v': 'module aa\n\nfn C.ord()\nfn C.apart()\n'
+			'vlib/bb/bb.v': 'module bb\n\nfn C.ord()\n'
+		})
+	})
+	modules := write_tree('binding_order_mods', {
+		'ext/a.v': 'module ext\n\nfn C.modded()\nfn C.elsewhere()\n'
+		'ext/b.v': 'module ext\n\nfn C.modded()\n'
+	})
+	mut project := build_graph(Options{
+		root: write_tree('binding_order_project', {
+			'q/a.v':         'module q\n\nfn C.ord()\n'
+			'q/b.v':         'module q\n\nfn C.ord()\n'
+			'q/p_nix.v':     'module q\n\nfn twice() {}\n'
+			'q/p_windows.v': 'module q\n\nfn twice() {}\n'
+		})
+	})
+	mut elsewhere := c_binding_at('elsewhere', 'vmodules/ext/a.v')
+	elsewhere.line = 4
+	elsewhere.end_line = 4
+	project.library = Library{
+		roots:   {
+			'vmodules': modules
+		}
+		symbols: [c_binding_at('modded', 'vmodules/ext/a.v'),
+			c_binding_at('modded', 'vmodules/ext/b.v'), elsewhere]
+	}
+	mut g := layer_graph(project, base)
+	g.cache_index()
+	ex := g.explain('C.ord')
+	assert ex.contains('declarations  : 4\n  fn C.ord()  (q/a.v:3)\n  fn C.ord()  (q/b.v:3)\n  fn C.ord()  (vlib/aa/aa.v:3) [library]\n  fn C.ord()  (vlib/bb/bb.v:3) [library]\n'), ex
+	mods := g.explain('C.modded')
+	assert mods.contains('declarations  : 2\n'), mods
+	assert !g.explain('twice').contains('declarations  :'), g.explain('twice')
+}
+
+fn test_a_vmodules_c_alias_body_ends_at_its_own_line() {
+	modules := write_tree('binding_mods_alias', {
+		'ext/a.v': 'module ext\n\npub type C.m = int\nfn C.near()\n'
+		'ext/b.v': 'module ext\n\npub type C.m = u32\nfn C.near()\n'
+	})
+	base := build_graph(Options{
+		root: write_tree('binding_mods_alias_base', {
+			'vlib/os/os.v': 'module os\n\nfn C.near()\n'
+		})
+	})
+	mut lib := []Symbol{}
+	for s in build_graph(Options{ root: os.join_path(modules, 'ext') }).symbols {
+		if s.id == 'C.m' {
+			lib << Symbol{
+				...s
+				file: 'vmodules/ext/' + s.file
+			}
+		}
+	}
+	mut g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		library: Library{
+			roots:   {
+				'vmodules': modules
+			}
+			symbols: lib
+		}
+	}, base)
+	g.cache_index()
+	assert g.get_body('C.m') == '// vmodules/ext/a.v:3-3 (library)\npub type C.m = int\n\n// vmodules/ext/b.v:3-3 (library)\npub type C.m = u32', g.get_body('C.m')
+}
+
+fn test_a_module_shown_for_a_c_binding_id_lists_no_declarations() {
+	g := build_graph(Options{
+		root: write_tree('binding_shown_module', {
+			'A/m.v':   'module m\n\nfn C.x()\n'
+			'B/n.v':   'module n\n\nfn C.x()\n'
+			// the module `C.x`, which the index shows, being last
+			'C/x/x.v': 'module x\n\npub fn yes() {}\n'
+		})
+	})
+	ex := g.explain_id('C.x', false)
+	assert ex.starts_with('module C.x  (C/x/x.v:1)'), ex
+	assert !ex.contains('declarations  :'), ex
+}
+
+fn explain_sym(id string, kind SymbolKind, line int) Symbol {
+	return Symbol{
+		id:        id
+		name:      id.all_after_last('.')
+		kind:      kind
+		signature: 'sig ${id}'
+		file:      if id.starts_with('bm.') { 'vlib/x.v' } else { 'a.v' }
+		line:      line
+	}
+}
+
+fn explain_edge(from string, to string, kind EdgeKind, provenance EdgeProvenance) Edge {
+	return Edge{
+		from:       from
+		to:         to
+		kind:       kind
+		provenance: provenance
+	}
+}
+
+fn test_explain_prints_no_line_for_what_a_declaration_does_not_have() {
+	// the graph records a field use, which only a field's explain reports
+	g := Graph{
+		symbols: [explain_sym('m.f', .function, 1), explain_sym('m.S.x', .field, 2),
+			explain_sym('m.w', .function, 3)]
+		edges:   [explain_edge('m.w', 'm.S.x', .writes, .extracted)]
+	}
+	assert g.explain_id('m.f', false) == 'fn f  (a.v:1)\nsig m.f { ... }   // a.v:1\n(use `get_body f` to read its source)'
+}
+
+fn test_explain_prints_each_relation_on_its_own_line() {
+	mut symbols := [Symbol{
+		...explain_sym('m.f', .function, 1)
+		doc: 'one\ntwo'
+	}]
+	for i, name in ['g', 'd', 'e', 'r', 'p', 'q', 'c'] {
+		symbols << explain_sym('m.${name}', .function, i + 2)
+	}
+	g := Graph{
+		symbols: symbols
+		edges:   [explain_edge('m.f', 'm.g', .calls, .extracted),
+			explain_edge('m.f', 'm.d', .defines, .extracted),
+			explain_edge('m.f', 'm.e', .embeds, .extracted),
+			explain_edge('m.f', 'm.r', .references, .extracted),
+			explain_edge('m.p', 'm.f', .defines, .extracted),
+			explain_edge('m.q', 'm.f', .references, .extracted),
+			explain_edge('m.c', 'm.f', .calls, .extracted)]
+	}
+	assert g.explain_id('m.f', false) == 'fn f  (a.v:1)\nsig m.f { ... }   // a.v:1\n  | one\n  | two\ndefined in    : p (a.v:6)\ndefines       : d (a.v:3)\nembeds        : e (a.v:4)\nreferences    : r (a.v:5)\nreferenced by : q (a.v:7)\ncalls         : g (a.v:2)\ncalled by     : c (a.v:8)\n(use `get_body f` to read its source)'
+}
+
+// each relation in a graph of its own, so that no other one sets its footnote
+fn test_explain_footnotes_how_each_relation_was_linked() {
+	symbols := [explain_sym('m.f', .function, 1), explain_sym('m.a', .function, 2),
+		explain_sym('m.b', .function, 3), explain_sym('m.c', .function, 4),
+		explain_sym('m.d', .function, 5)]
+	top := 'fn f  (a.v:1)\nsig m.f { ... }   // a.v:1\n'
+	hint := '\n(use `get_body f` to read its source)'
+	inferred := '\n  ^ [inferred] = picked among several same-named candidates by the inferred receiver type or by locality/visibility, not a name that was unambiguous outright — see the edge provenance note in README'
+	comptime := '\n  ^ [comptime] = a call on `x.\$(field.name)` in a `\$for field in T.fields` loop, linked to the method on each field type the loop reaches'
+	lowered := '\n  ^ [lowered] = slice syntax, `a[1..]`, which V lowers to a call of `array.slice` (`string.substr` for a string); the source writes no call'
+	labels := 'a (a.v:2) [inferred], b (a.v:3) [comptime], c (a.v:4) [lowered], d (a.v:5)'
+	how := [EdgeProvenance.inferred, .comptime, .lowered, .extracted]
+	mut calls := []Edge{}
+	mut called := []Edge{}
+	for i, id in ['m.a', 'm.b', 'm.c', 'm.d'] {
+		calls << explain_edge('m.f', id, .calls, how[i])
+		called << explain_edge(id, 'm.f', .calls, how[i])
+	}
+	out := Graph{
+		symbols: symbols
+		edges:   calls
+	}
+	assert out.explain_id('m.f', false) == '${top}calls         : ${labels}${inferred}${comptime}${lowered}${hint}'
+	into := Graph{
+		symbols: symbols
+		edges:   called
+	}
+	assert into.explain_id('m.f', false) == '${top}called by     : ${labels}${inferred}${comptime}${lowered}${hint}'
+	two := 'a (a.v:2) [inferred], b (a.v:3)'
+	for kind, title in {
+		EdgeKind.references: 'references    '
+		EdgeKind.embeds:     'embeds        '
+	} {
+		g := Graph{
+			symbols: symbols
+			edges:   [explain_edge('m.f', 'm.a', kind, .inferred),
+				explain_edge('m.f', 'm.b', kind, .extracted)]
+		}
+		assert g.explain_id('m.f', false) == '${top}${title}: ${two}${inferred}${hint}'
+	}
+	by := Graph{
+		symbols: symbols
+		edges:   [explain_edge('m.a', 'm.f', .references, .inferred),
+			explain_edge('m.b', 'm.f', .references, .extracted)]
+	}
+	assert by.explain_id('m.f', false) == '${top}referenced by : ${two}${inferred}${hint}'
+}
+
+// explain_call_edges are edges to the name `run`: two calls of it among others that
+// are no call site that could be one of its declarations'.
+fn explain_call_edges(module_name string) []Edge {
+	return [
+		explain_edge('${module_name}.a', 'run', .references, .extracted),
+		Edge{
+			from:  '${module_name}.a'
+			to:    'run'
+			kind:  .calls
+			lines: [3]
+		},
+		Edge{
+			from:  '${module_name}.b'
+			to:    'run'
+			kind:  .calls
+			lines: [4]
+		},
+		explain_edge('${module_name}.b', 'walk', .calls, .extracted),
+		explain_edge('${module_name}.c', 'run', .calls, .undeclared),
+		explain_edge('ghost', 'run', .calls, .extracted),
+	]
+}
+
+fn test_explain_lists_the_call_sites_it_could_not_attribute() {
+	g := Graph{
+		symbols: [explain_sym('m.a', .function, 1), explain_sym('m.b', .function, 2),
+			explain_sym('m.c', .function, 3), explain_sym('m.run', .function, 4),
+			explain_sym('n.run', .function, 5), explain_sym('k.run', .constant, 6)]
+		edges:   explain_call_edges('m')
+	}
+	top := 'fn run  (a.v:4)\nsig m.run { ... }   // a.v:4\n'
+	hint := '(use `get_body run` to read its source)'
+	assert g.explain_id('m.run', true) == '${top}possibly called by: a (a.v:1) at line 3, b (a.v:2) at line 4\n  ^ `run` has 3 declarations, so these call sites could not be attributed to one of them\n${hint}'
+	assert g.explain_id('m.run', false) == '${top}${hint}'
+	// a const is not called, and has no body to read
+	assert g.explain_id('k.run', true) == 'const run  (a.v:6)\nsig k.run   // a.v:6'
+}
+
+fn test_explain_lists_no_unattributed_call_site_for_a_name_declared_once() {
+	g := Graph{
+		symbols: [explain_sym('m.a', .function, 1), explain_sym('m.run', .function, 4)]
+		edges:   explain_call_edges('m')
+	}
+	assert g.explain_id('m.run', true) == 'fn run  (a.v:4)\nsig m.run { ... }   // a.v:4\nreferenced by : a (a.v:1)\ncalled by     : a (a.v:1) at line 3\n(use `get_body run` to read its source)'
+}
+
+fn test_explain_lists_the_unattributed_call_sites_of_the_base_too() {
+	mut edges := explain_call_edges('bm')
+	edges << Edge{
+		from:  'm.a'
+		to:    'run'
+		kind:  .calls
+		lines: [9]
+	}
+	base := Graph{
+		root:    '/nowhere/v'
+		symbols: [explain_sym('bm.a', .function, 1), explain_sym('bm.b', .function, 2),
+			explain_sym('bm.c', .function, 3), explain_sym('m.a', .function, 4),
+			Symbol{
+				...explain_sym('run', .function, 5)
+				file: 'vlib/x.v'
+			}, Symbol{
+				...explain_sym('walk', .function, 6)
+				file: 'vlib/x.v'
+			}]
+		// the last caller is the project's declaration, not this one
+		edges:   edges
+	}
+	mut g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		symbols: [explain_sym('m.a', .function, 1), explain_sym('m.run', .function, 4),
+			explain_sym('n.run', .function, 5)]
+	}, base)
+	g.cache_index()
+	assert g.explain_id('m.run', true) == 'fn run  (a.v:4)\nsig m.run { ... }   // a.v:4\npossibly called by: a (vlib/x.v:1) [library] at line 3, b (vlib/x.v:2) [library] at line 4\n  ^ `run` has 3 declarations, so these call sites could not be attributed to one of them\n(use `get_body run` to read its source)'
+	assert g.explain_id('bm.a', false).all_before('\n') == 'fn a  (vlib/x.v:1) [library]'
+}
+
+fn test_explain_marks_a_declaration_only_the_library_has() {
+	g := Graph{
+		library: Library{
+			symbols: [explain_sym('bm.a', .function, 1)]
+		}
+	}
+	assert g.explain_id('bm.a', false).all_before('\n') == 'fn a  (vlib/x.v:1) [library]'
+}
+
+fn test_explain_prints_the_uses_of_a_field() {
+	g := Graph{
+		symbols: [explain_sym('m.S.x', .field, 1), explain_sym('m.w', .function, 2),
+			explain_sym('m.r', .function, 3)]
+		edges:   [Edge{
+			from:  'm.w'
+			to:    'm.S.x'
+			kind:  .writes
+			lines: [2]
+		}, Edge{
+			from:  'm.r'
+			to:    'm.S.x'
+			kind:  .reads
+			lines: [3]
+		}]
+	}
+	assert g.explain_id('m.S.x', false) == 'field x  (a.v:1)\nsig m.S.x   // a.v:1\nchanged by    : w (a.v:2) at line 2\nread by       : r (a.v:3) at line 3'
+}
+
+fn test_get_body_gives_every_body_of_as_many_declarations_as_it_shows() {
+	mut files := map[string]string{}
+	mut bodies := []string{}
+	for i in 0 .. max_bodies {
+		files['m${i}/a.v'] = 'module m${i}\n\npub fn same() {}\n'
+		bodies << '// m${i}/a.v:3-3\npub fn same() {}'
+	}
+	g := build_graph(Options{ root: write_tree('explain_max_bodies', files) })
+	assert g.get_body('same') == bodies.join('\n\n')
+}
+
+fn test_get_body_of_a_line_at_either_end_of_its_file() {
+	root := write_tree('explain_body_ends', {
+		'a.v': 'fn f() {\n}\n'
+	})
+	first := Graph{
+		root:    root
+		symbols: [explain_sym('m.f', .function, 0)]
+	}
+	assert first.get_body('m.f') == '// a.v:0-2\nfn f() {\n}'
+	// one past the three lines, the last of them empty
+	past := Graph{
+		root:    root
+		symbols: [explain_sym('m.f', .function, 4)]
+	}
+	assert past.get_body('m.f') == '(no source)'
+}
+
+// split_binding_tree is a V tree whose two main programs and one vlib module declare
+// `C.ord`, so each declaration has an id of its own, and each calls it.
+fn split_binding_tree(name string) Graph {
+	return build_graph(Options{
+		root: write_tree(name, {
+			'cmd/a/a.v':   'module main\n\nfn C.ord()\nfn first() {\n\tC.ord()\n}\n'
+			'cmd/b/b.v':   'module main\n\nfn C.ord()\nfn second() {\n\tC.ord()\n}\n'
+			'vlib/aa/a.v': 'module aa\n\nfn C.ord()\npub fn third() {\n\tC.ord()\n}\n'
+		})
+	})
+}
+
+fn test_a_c_binding_a_main_program_splits_is_shown_as_one() {
+	g := split_binding_tree('split_binding_main')
+	for query in ['C.ord', 'ord', 'C.ord@cmd/a/a.v'] {
+		ex := g.explain(query)
+		assert ex.starts_with('fn '), ex
+		assert ex.contains('declarations  : 3\n  fn C.ord()  (cmd/a/a.v:3)\n  fn C.ord()  (cmd/b/b.v:3)\n  fn C.ord()  (vlib/aa/a.v:3)\n'), ex
+		called := ex.all_after('called by     : ').all_before('\n')
+		assert called.contains('first ') && called.contains('second ') && called.contains('third '), ex
+	}
+	assert g.get_body('C.ord') == '// cmd/a/a.v:3-3\nfn C.ord()\n\n// cmd/b/b.v:3-3\nfn C.ord()\n\n// vlib/aa/a.v:3-3\nfn C.ord()', g.get_body('C.ord')
+	assert g.get_body('ord') == g.get_body('C.ord'), g.get_body('ord')
+	// `query`, `path` and `neighbors` still see each declaration
+	assert g.resolve_all('ord').len == 3, g.resolve_all('ord').str()
+}
+
+fn test_a_c_binding_two_test_files_split_is_shown_as_one() {
+	g := build_graph(Options{
+		root: write_tree('split_binding_tests', {
+			'm/a_test.v': 'module m\n\nfn C.ord()\n'
+			'm/b_test.v': 'module m\n\nfn C.ord()\n'
+			'm/c.v':      'module m\n\nfn C.ord()\n'
+		})
+	})
+	ex := g.explain('C.ord')
+	assert ex.contains('(m/c.v:3)\n'), ex
+	assert ex.contains('declarations  : 3\n  fn C.ord()  (m/c.v:3)\n  fn C.ord()  (m/a_test.v:3)\n  fn C.ord()  (m/b_test.v:3)\n'), ex
+}
+
+fn test_a_c_struct_a_main_program_splits_is_not_grouped() {
+	g := build_graph(Options{
+		root: write_tree('split_binding_struct', {
+			'a.v': 'module main\n\nstruct C.S {}\n'
+			'b.v': 'module main\n\nstruct C.S {}\n'
+		})
+	})
+	assert g.explain('C.S') == 'no symbol matches: C.S'
+	assert g.explain('S').starts_with('`S` names 2 declarations'), g.explain('S')
+	assert g.get_body('C.S') == 'no symbol matches: C.S'
+}
+
+// the project's library holds a copy from a file the base splits the id of, so the
+// copy keeps the id that file has in no graph of the base's: it is one declaration,
+// listed once, and its callers are listed with the others'.
+fn test_a_layered_graph_shows_a_split_c_binding_once() {
+	base := build_graph(Options{
+		root: write_tree('split_binding_base', {
+			'cmd/a/a.v':   'module main\n\nfn C.ord()\n'
+			'vlib/aa/a.v': 'module aa\n\nfn C.ord()\npub fn third() {\n\tC.ord()\n}\n'
+			'vlib/bb/b.v': 'module bb\n\nfn C.ord()\npub fn fourth() {\n\tC.ord()\n}\n'
+		})
+	})
+	lib := Symbol{
+		id:        'C.ord'
+		name:      'ord'
+		kind:      .function
+		signature: 'fn C.ord()'
+		file:      'vlib/aa/a.v'
+		line:      3
+	}
+	mut g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		symbols: [Symbol{
+			id:   'p.mine'
+			name: 'mine'
+			kind: .function
+			file: 'p.v'
+			line: 1
+		}]
+		edges:   [Edge{
+			from:  'p.mine'
+			to:    'C.ord'
+			kind:  .calls
+			lines: [2]
+		}]
+		library: Library{
+			symbols: [lib]
+		}
+	}, base)
+	g.cache_index()
+	ex := g.explain('C.ord')
+	assert ex.contains('declarations  : 2\n'), ex
+	assert ex.count('  fn C.ord()  (vlib/aa/a.v:3) [library]\n') == 1, ex
+	called := ex.all_after('called by     : ').all_before('\n')
+	assert called.contains('mine (p.v:1) at line 2') && called.contains('third ')
+		&& called.contains('fourth '), ex
+}
+
+fn test_a_layered_graph_lists_the_vmodules_declaration_a_c_binding_shadows() {
+	base := build_graph(Options{
+		root: write_tree('binding_shadow_base', {
+			'vlib/aa/a.v': 'module aa\n\nfn C.ord()\n'
+		})
+	})
+	decl := fn (name string, file string) Symbol {
+		return Symbol{
+			id:        'C.${name}'
+			name:      name
+			kind:      .function
+			signature: 'fn C.${name}()'
+			file:      file
+			line:      3
+		}
+	}
+	mut g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		symbols: [decl('mine', 'p.v')]
+		library: Library{
+			symbols: [decl('ord', 'vmodules/ext/a.v'), decl('ord', 'vmodules/ext/b.v'),
+				decl('mine', 'vmodules/ext/a.v')]
+		}
+	}, base)
+	g.cache_index()
+	ord := g.explain('C.ord')
+	assert ord.contains('declarations  : 3\n  fn C.ord()  (vlib/aa/a.v:3) [library]\n  fn C.ord()  (vmodules/ext/a.v:3) [library]\n  fn C.ord()  (vmodules/ext/b.v:3) [library]\n'), ord
+	mine := g.explain('C.mine')
+	assert mine.starts_with('fn mine  (p.v:3)\n'), mine
+	assert mine.contains('declarations  : 2\n  fn C.mine()  (p.v:3)\n  fn C.mine()  (vmodules/ext/a.v:3) [library]\n'), mine
+}
+
+// of the library declarations the project's own ids shadow, only a module's C ones are
+// kept aside
+fn test_a_layered_graph_keeps_aside_only_a_modules_shadowed_c_declarations() {
+	decl := fn (id string, file string) Symbol {
+		return Symbol{
+			id:        id
+			name:      id.all_after_last('.')
+			kind:      .function
+			signature: 'fn ${id}()'
+			file:      file
+			line:      3
+		}
+	}
+	g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		symbols: [decl('C.mine', 'p.v'), decl('p.f', 'p.v')]
+		library: Library{
+			symbols: [decl('C.mine', 'vmodules/ext/a.v'), decl('C.mine', 'vlib/aa/a.v'),
+				decl('p.f', 'vmodules/ext/a.v')]
+		}
+	}, Graph{})
+	assert g.base.bindings.map('${it.id} ${it.file}') == ['C.mine vmodules/ext/a.v'], g.base.bindings.str()
+}
+
+// split_copy is one declaration of a C function, or type alias, as a graph that split its
+// name has it.
+fn split_copy(name string, file string, kind SymbolKind) Symbol {
+	return Symbol{
+		id:        'C.${name}@${file}'
+		name:      name
+		kind:      kind
+		signature: 'fn C.${name}()'
+		file:      file
+		line:      3
+	}
+}
+
+fn test_the_copies_of_a_c_binding_are_the_functions_of_that_name_alone() {
+	g := build_graph(Options{
+		root: write_tree('split_only_that_name', {
+			'a.v': 'module main\n\nstruct C.stat {}\nfn C.stat()\nfn C.other()\n'
+			'b.v': 'module main\n\nstruct C.stat {}\nfn C.stat()\nfn C.other()\n'
+			'c.v':   'module main\n\nstruct C.stat {}\n'
+			'm/s.v': 'module m\n\nstruct C.stat {}\n'
+		})
+	})
+	ex := g.explain('C.stat')
+	// one declaration to show, not the structs' beside it
+	assert ex.starts_with('fn stat  ('), ex
+	assert ex.contains('declarations  : 2\n  fn C.stat()  (a.v:4)\n  fn C.stat()  (b.v:4)\n'), ex
+	assert g.get_body('C.stat') == '// a.v:4-4\nfn C.stat()\n\n// b.v:4-4\nfn C.stat()', g.get_body('C.stat')
+	assert g.explain('C.nothing') == 'no symbol matches: C.nothing'
+	assert g.get_body('C.nothing') == 'no symbol matches: C.nothing'
+}
+
+fn test_a_c_binding_only_the_library_has_split_is_shown_as_one() {
+	g := Graph{
+		symbols: [split_copy('ord', 'vlib/dd/d.v', .struct_)]
+		library: Library{
+			symbols: [split_copy('ord', 'vlib/aa/a.v', .function),
+				split_copy('ord', 'vlib/bb/b.v', .function),
+				split_copy('other', 'vlib/aa/a.v', .function),
+				split_copy('ord', 'vlib/cc/c.v', .struct_)]
+		}
+	}
+	ex := g.explain('C.ord')
+	// of two equally preferred copies, the later
+	assert ex.starts_with('fn ord  (vlib/bb/b.v:3) [library]\n'), ex
+	assert ex.contains('declarations  : 2\n  fn C.ord()  (vlib/aa/a.v:3) [library]\n  fn C.ord()  (vlib/bb/b.v:3) [library]\n'), ex
+	body := g.get_body('C.ord')
+	assert body.contains('vlib/aa/a.v') && body.contains('vlib/bb/b.v')
+		&& !body.contains('vlib/cc/c.v'), body
+}
+
+fn test_a_split_c_binding_is_one_of_the_declarations_of_its_short_name() {
+	g := build_graph(Options{
+		root: write_tree('split_short_name', {
+			'm/a.v':      'module m\n\nfn C.ord()\n'
+			'm/b_test.v': 'module m\n\nfn C.ord()\n'
+			'm/c_test.v': 'module m\n\nfn C.ord()\n'
+			'n/n.v':      'module n\n\npub fn ord() {}\n'
+		})
+	})
+	ex := g.explain('ord')
+	assert ex.starts_with('`ord` names 2 declarations; each follows.\n'), ex
+	// the copy shown is the one outside the tests
+	assert g.explain('C.ord').starts_with('fn ord  (m/a.v:3)\n'), g.explain('C.ord')
+}
+
+fn test_the_callers_of_a_split_c_binding_are_listed_from_the_copy_asked_for() {
+	g := split_binding_tree('split_binding_order')
+	callers := fn [g] (query string) []string {
+		line := g.explain(query).all_after('called by     : ').all_before('\n')
+		return line.split(', ').map(it.all_before(' '))
+	}
+	assert callers('C.ord@cmd/b/b.v') == ['second', 'first', 'third']
+	assert callers('C.ord') == ['third', 'first', 'second']
+}
+
+fn test_a_layered_graph_lists_every_split_copy_of_the_project_and_its_modules() {
+	base := build_graph(Options{
+		root: write_tree('split_layer_base', {
+			'vlib/aa/a.v': 'module aa\n\nfn C.ord()\n'
+		})
+	})
+	mut g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		symbols: [split_copy('ord', 'p/a.v', .function), split_copy('ord', 'p/b.v', .function)]
+		library: Library{
+			symbols: [split_copy('ord', 'vmodules/ext/a.v', .function)]
+		}
+	}, base)
+	g.cache_index()
+	ex := g.explain('C.ord')
+	assert ex.contains('declarations  : 4\n  fn C.ord()  (p/a.v:3)\n  fn C.ord()  (p/b.v:3)\n  fn C.ord()  (vlib/aa/a.v:3) [library]\n  fn C.ord()  (vmodules/ext/a.v:3) [library]\n'), ex
+}
+
+fn test_a_project_declaration_comes_before_the_library_one_for_a_binding_or_not() {
+	sym := fn (id string, file string) Symbol {
+		return Symbol{
+			id:        id
+			name:      'f'
+			kind:      .function
+			signature: 'fn f()'
+			file:      file
+			line:      1
+		}
+	}
+	root := write_tree('binding_project_first', {
+		'a.v': 'fn f() {}\n'
+	})
+	// `m.f` is the library's id and the end of the project's
+	tail := Graph{
+		root:    root
+		symbols: [sym('p.m.f', 'a.v')]
+		library: Library{
+			symbols: [sym('m.f', 'vlib/m/m.v')]
+		}
+	}
+	assert tail.explain('m.f').starts_with('fn f  (a.v:1)\n'), tail.explain('m.f')
+	// both have the id, as a module of the project's named like one of vlib has
+	same := Graph{
+		root:    root
+		symbols: [sym('os.f', 'a.v')]
+		library: Library{
+			symbols: [sym('os.f', 'vlib/os/os.v')]
+		}
+	}
+	assert same.get_body('os.f') == '// a.v:1-1\nfn f() {}', same.get_body('os.f')
+}
+
+fn test_a_layered_graph_shows_the_projects_c_binding_before_the_bases_split_copies() {
+	base := split_binding_tree('split_binding_project_shown')
+	mut g := layer_graph(Graph{
+		root:    '/nowhere/proj'
+		symbols: [Symbol{
+			id:        'C.ord'
+			name:      'ord'
+			kind:      .function
+			signature: 'fn C.ord()'
+			file:      'p.v'
+			line:      3
+		}]
+	}, base)
+	g.cache_index()
+	assert g.explain('C.ord').starts_with('fn ord  (p.v:3)\n'), g.explain('C.ord')
+}
+
+fn test_a_name_nothing_declares_names_no_declaration() {
+	g := Graph{}
+	assert g.named_declarations('nope') == []string{}
+	assert g.explain('nope') == 'no symbol matches: nope'
+	assert g.get_body('nope') == 'no symbol matches: nope'
+}
+
+// `C.zz` is one row in the list of `zz`, so its count is of the callers of both copies:
+// `main`, which calls its own file's, and `a` and `b`, which call the module's
+fn test_a_long_list_counts_the_callers_of_every_copy_of_a_c_binding() {
+	mut files := {
+		'main.v': 'module main\n\nfn C.zz() int\n\nfn main() {\n\tC.zz()\n}\n'
+		'm/m.v':  'module m\n\nfn C.zz() int\n\npub fn a() {\n\tC.zz()\n}\n\npub fn b() {\n\tC.zz()\n}\n'
+	}
+	for i in 0 .. max_shown {
+		files['o${i}/o.v'] = 'module o${i}\n\npub fn zz() {}\n'
+	}
+	list := build_graph(Options{ root: write_tree('binding_list_callers', files) }).explain('zz')
+	assert list.count('fn C.zz@') == 1, list
+	assert list.contains('(main.v:3), 3 caller(s)'), list
+}
+
+// a caller that calls both copies of a C function is one caller of its row
+fn test_a_long_list_counts_a_caller_of_two_copies_once() {
+	mut files := {
+		'main.v': 'module main\n\nfn C.zz() int\n\nfn main() {}\n'
+		'a/a.v':  'module a\n\nfn C.zz() int\n\npub fn say() {}\n'
+		'b/b.v':  'module b\n\nfn C.zz() int\n\npub fn say() {}\n'
+		'w/w.v':  'module w\n\nimport a\nimport b\n\nfn use() {\n\ta.say()\n\tb.say()\n\tC.zz()\n}\n'
+	}
+	for i in 0 .. max_shown {
+		files['o${i}/o.v'] = 'module o${i}\n\npub fn zz() {}\n'
+	}
+	g := build_graph(Options{ root: write_tree('binding_list_once', files) })
+	assert g.edges.filter(it.kind == .calls && it.from == 'w.use' && it.to.starts_with('C.zz@')).len == 2, g.edges.str()
+	list := g.explain('zz')
+	assert list.count('fn C.zz@') == 1, list
+	assert list.contains('1 caller(s)'), list
+	assert !list.contains('2 caller(s)'), list
+}
+
+// up to max_shown declarations are each shown in full, in order with a blank line
+// between them
+fn test_explain_shows_max_shown_declarations_in_full_in_order() {
+	mut files := map[string]string{}
+	for i in 0 .. max_shown {
+		files['o${i}/o.v'] = 'module o${i}\n\npub fn zz() {}\n'
+	}
+	full := build_graph(Options{ root: write_tree('explain_in_full', files) }).explain('zz')
+	assert full.starts_with('`zz` names ${max_shown} declarations; each follows.\n\nfn zz  (o0/o.v:3)\n'), full
+	assert full.contains('\n\nfn zz  (o1/o.v:3)\n'), full
+	// a missing entry fails the comparison from either side
+	assert full.index('(o6/o.v:3)') or { full.len } < full.index('(o7/o.v:3)') or { -1 }, full
+}
+
+// a call a declaration makes is not one of its callers
+fn test_a_long_list_counts_no_call_the_declaration_makes() {
+	mut files := {
+		'm/m.v': 'module m\n\nfn helper() {}\n\npub fn zz() {\n\thelper()\n}\n'
+	}
+	for i in 0 .. max_shown {
+		files['o${i}/o.v'] = 'module o${i}\n\npub fn zz() {}\n'
+	}
+	list := build_graph(Options{ root: write_tree('list_own_calls', files) }).explain('zz')
+	assert list.contains('fn m.zz  (m/m.v:5), 0 caller(s)'), list
+}
+
+fn test_a_long_list_of_names_stops_at_forty() {
+	mut files := map[string]string{}
+	for i in 0 .. 40 {
+		files['m${i:02}/a.v'] = 'module m${i:02}\n\npub fn zz() {}\n'
+	}
+	all := build_graph(Options{ root: write_tree('list_forty', files) }).explain('zz')
+	assert all.count(' caller(s)') == 40, all
+	assert !all.contains('…'), all
+	files['m40/a.v'] = 'module m40\n\npub fn zz() {}\n'
+	cut := build_graph(Options{ root: write_tree('list_forty_one', files) }).explain('zz')
+	assert cut.count(' caller(s)') == 40, cut
+	assert cut.ends_with('\n  … (1 more)'), cut
+}
+
+// a source file removed since the graph was built is named, with the reason
+fn test_get_body_of_a_declaration_whose_file_is_gone_says_it_cannot_read_it() {
+	root := write_tree('body_gone', {
+		'm/a.v': 'module m\n\nfn f() {\n}\n'
+	})
+	g := build_graph(Options{ root: root })
+	os.rm(os.join_path(root, 'm', 'a.v')) or { panic(err) }
+	body := g.get_body('f')
+	assert body.starts_with('cannot read m/a.v: '), body
+}
+
+// a base graph with no hash for a file gives its bodies with no drift warning
+fn test_get_body_of_a_base_c_binding_whose_file_has_no_hash_is_read_as_it_is() {
+	mut base := build_graph(Options{
+		root: write_tree('split_binding_no_hash', {
+			'vlib/aa/a.v': 'module aa\n\nfn C.ord()\n'
+			'vlib/bb/b.v': 'module bb\n\nfn C.ord()\n'
+		})
+	})
+	base.file_hashes = map[string]string{}
+	mut g := layer_graph(Graph{
+		root: '/nowhere/proj'
+	}, base)
+	g.cache_index()
+	body := g.get_body('C.ord')
+	assert body == '// vlib/aa/a.v:3-3\nfn C.ord()\n\n// vlib/bb/b.v:3-3\nfn C.ord()', body
+}
+
+// an id the graph has no declaration for is kept as it is, and gets no row in a list
+fn test_an_id_with_no_declaration_is_passed_through_and_not_listed() {
+	g := split_binding_tree('split_binding_unknown_id')
+	ids := ['nope', 'C.ord@cmd/a/a.v']
+	assert g.one_per_binding(ids) == ids, g.one_per_binding(ids).str()
+	list := g.list_declarations('ord', ids)
+	assert list.starts_with('`ord` names 2 declarations'), list
+	assert list.count(' caller(s)') == 1 && !list.contains('nope'), list
+}
+
+// a copy whose file can't be read holds no call
+fn test_copy_holding_passes_over_a_copy_whose_file_is_gone() {
+	copies := [
+		Symbol{
+			id:   'm.f'
+			name: 'f'
+			kind: .function
+			file: 'gone.v'
+			line: 1
+		},
+		Symbol{
+			id:   'm.f'
+			name: 'f'
+			kind: .function
+			file: 'here.v'
+			line: 1
+		},
+	]
+	g := Graph{
+		root:    write_tree('copy_gone', {
+			'here.v': 'fn f() {\n\tg()\n}\n'
+		})
+		symbols: copies
+	}
+	held := g.copy_holding(copies, [2]) or { Symbol{} }
+	assert held.file == 'here.v', held.str()
+}

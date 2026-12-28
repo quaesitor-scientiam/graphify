@@ -1364,14 +1364,10 @@ fn reconstruct(prev map[string]string, start string, goal string) []string {
 // explain summarizes one node: its signature/location, what it defines or is
 // defined by, and what it calls / is called by.
 // A name with several declarations is each of them: up to max_shown in full, one
-// after another, or more as a list to name one from.
+// after another, or more as a list to name one from. The copies of a C function or
+// type alias that have ids of their own are one declaration to it (one_per_binding).
 pub fn (g Graph) explain(node string) string {
-	idx := g.index()
-	mut ids := g.resolve_all(node)
-	if ids.len == 0 && node in idx.lib_by_id {
-		// a library declaration, named by its id (`vlib.os.join_path`)
-		ids = [node]
-	}
+	ids := g.named_declarations(node)
 	if ids.len == 0 {
 		return 'no symbol matches: ${node}'
 	}
@@ -1403,7 +1399,7 @@ fn (g Graph) list_declarations(node string, ids []string) string {
 		s := idx.symbol(id) or { continue }
 		rows << DeclRow{
 			s:       s
-			callers: idx.edges_of(id).filter(it.kind == .calls && it.to == id).len
+			callers: g.caller_count(s, id)
 		}
 	}
 	rows.sort_with_compare(fn (a &DeclRow, b &DeclRow) int {
@@ -1423,6 +1419,27 @@ fn (g Graph) list_declarations(node string, ids []string) string {
 struct DeclRow {
 	s       Symbol
 	callers int
+}
+
+// caller_count is how many calls the declaration `id` (`s`) has. For a C function or
+// type alias, whose copies are one row of the list, it is how many callers they have
+// between them: one that reaches two copies counts once.
+fn (g Graph) caller_count(s Symbol, id string) int {
+	idx := g.index()
+	copies := g.binding_copies(s)
+	if copies.len == 0 {
+		return idx.edges_of(id).filter(it.kind == .calls && it.to == id).len
+	}
+	mut from := map[string]bool{}
+	for copy in uniq(copies.map(it.s.id)) {
+		for e in idx.edges_of(copy) {
+			// a binding has no body, so every call on it is one to it
+			if e.kind == .calls {
+				from[e.from] = true
+			}
+		}
+	}
+	return from.len
 }
 
 // build_mark is ` [$if use_openssl ?]` for a declaration only some builds have
@@ -1455,9 +1472,216 @@ fn (g Graph) other_builds(s Symbol) []string {
 	return out
 }
 
+// SiteOrigin is which part of a graph a declaration of a binding is in, which says where
+// its source is read from: the graph's own, the base under a layered graph, a layered
+// graph's VMODULES module, or the library declarations the project reaches.
+enum SiteOrigin {
+	own
+	base
+	mods
+	library
+}
+
+struct BindingSite {
+	s      Symbol
+	origin SiteOrigin
+}
+
+// is_binding reports whether `s` declares a C function or type alias, whose name is one
+// for the whole program: every file that declares it shares its id. A merged graph's id
+// has its sources' labels before it, and a copy that disambiguate_ids gave an id of its
+// own has its file after it. A `JS.` binding is no symbol of its own (extract_fn).
+fn is_binding(s Symbol) bool {
+	if s.kind !in [SymbolKind.function, .type_alias] {
+		return false
+	}
+	name := binding_key(s.id.all_after_last('::'))
+	return name.starts_with('C.') && name.count('.') == 1
+}
+
+// binding_key is the id a C function or type alias has before disambiguate_ids adds the file
+// of each copy, which it does for all of them when a main program declares the name, or two
+// test files do.
+fn binding_key(id string) string {
+	return id.all_before('@')
+}
+
+// named_declarations is what `node` names to explain and get_body: the copies of a C
+// function or type alias of that name when no declaration has it as its id, else
+// resolve_all's, else the library declaration with that id; those copies as one
+// (one_per_binding).
+fn (g Graph) named_declarations(node string) []string {
+	idx := g.index()
+	// before resolve_all, which takes `C.stat` for the end of the struct `os.C.stat`
+	if !idx.has(node) {
+		copies := g.split_binding(node)
+		if copies.len > 0 {
+			return g.one_per_binding(copies)
+		}
+	}
+	mut ids := g.resolve_all(node)
+	if ids.len == 0 && node in idx.lib_by_id {
+		ids = [node]
+	}
+	return g.one_per_binding(ids)
+}
+
+// split_binding is the ids of the copies of `node`, a C function or type alias that has no
+// declaration with that id alone; none for any other reference.
+fn (g Graph) split_binding(node string) []string {
+	mut ids := []string{}
+	if !node.all_after_last('::').starts_with('C.') {
+		return ids
+	}
+	for s in g.all_symbols() {
+		if binding_key(s.id) == node && is_binding(s) {
+			ids << s.id
+		}
+	}
+	for s in g.library.symbols {
+		if binding_key(s.id) == node && is_binding(s) {
+			ids << s.id
+		}
+	}
+	return ids
+}
+
+// one_per_binding is `ids` with the copies of one C function or type alias cut to the one
+// shown_before prefers: they are one declaration to whoever names it.
+fn (g Graph) one_per_binding(ids []string) []string {
+	idx := g.index()
+	mut out := []string{}
+	mut at := map[string]int{}
+	mut shown := map[string]Symbol{}
+	for id in ids {
+		s := idx.symbol(id) or { idx.lib_by_id[id] or { Symbol{} } }
+		if !is_binding(s) {
+			out << id
+			continue
+		}
+		key := binding_key(id)
+		if i := at[key] {
+			if shown_before(s, shown[key]) {
+				out[i] = id
+				shown[key] = s
+			}
+		} else {
+			at[key] = out.len
+			shown[key] = s
+			out << id
+		}
+	}
+	return out
+}
+
+// binding_copies is every declaration of `s`'s name when `s` is a binding, and none when
+// it isn't: the index shows one of them, but no one of them is the callee of every caller.
+// Tests come after the rest, which keep their order in the graph. A declaration in a
+// file of the base's that the project has too (another clone of V, over the V graph) is
+// left to the project's copy of that file.
+fn (g Graph) binding_copies(s Symbol) []BindingSite {
+	if !is_binding(s) {
+		return []BindingSite{}
+	}
+	key := binding_key(s.id)
+	mut all := []BindingSite{}
+	if isnil(g.base.under) {
+		add_copies(mut all, g.symbols, key, .own)
+	} else {
+		add_copies(mut all, g.symbols[..g.base.own], key, .own)
+		// all of the base's: all_symbols leaves out an id the project has too
+		base := g.index().under.layer.at.map(g.base.under.symbols[it])
+		add_copies(mut all, base.filter(it.file !in g.file_hashes), key, .base)
+		add_copies(mut all, g.symbols[g.base.own..], key, .mods)
+	}
+	add_copies(mut all, g.base.bindings, key, .mods)
+	add_copies(mut all, g.library.symbols, key, .library)
+	mut sites := []BindingSite{}
+	mut tests := []BindingSite{}
+	for site in all {
+		// a module of a folder named C has an id a function of the C namespace could have
+		if !is_binding(site.s) {
+			continue
+		}
+		if is_test_file(site.s.file) {
+			tests << site
+		} else {
+			sites << site
+		}
+	}
+	sites << tests
+	return sites
+}
+
+// add_copies adds to `all` the declarations among `symbols` of the name `key`
+// (binding_key).
+fn add_copies(mut all []BindingSite, symbols []Symbol, key string, origin SiteOrigin) {
+	for o in symbols {
+		if binding_key(o.id) == key {
+			all << BindingSite{o, origin}
+		}
+	}
+}
+
+// binding_sites is `copies` (binding_copies) with each declaration once: a project's
+// library has the vlib declarations it reaches, which the base under it has too.
+fn binding_sites(copies []BindingSite) []BindingSite {
+	mut listed := map[string]bool{}
+	mut sites := []BindingSite{}
+	for site in copies {
+		// with a merged graph's labels, which tell its sources' files apart
+		at := site.s.id.all_before('C.') + site.s.loc()
+		if at !in listed {
+			listed[at] = true
+			sites << site
+		}
+	}
+	return sites
+}
+
+// binding_body is get_body for a binding that several files declare: the source of each,
+// up to explain_list_cap, and where the rest are. None for any other declaration.
+fn (g Graph) binding_body(s Symbol) ?string {
+	sites := binding_sites(g.binding_copies(s))
+	if sites.len < 2 {
+		return none
+	}
+	mut out := []string{}
+	mut rest := []string{}
+	for i, site in sites {
+		if i >= explain_list_cap {
+			rest << site.s.loc()
+			continue
+		}
+		out << match site.origin {
+			.own {
+				g.body_at(site.s, os.join_path(g.source_root(site.s), site.s.file), g.file_hashes[site.s.file] or {
+					''
+				}, g.symbols_of(site.s.file))
+			}
+			.base {
+				// the base's own declarations bound it: symbols_of leaves out the ids
+				// the project has too
+				g.body_at(site.s, os.join_path(g.base.root, site.s.file), g.base.under.file_hashes[site.s.file] or {
+					''
+				}, g.base.under.symbols.filter(it.file == site.s.file))
+			}
+			// a VMODULES module's declarations are library ones too: end_line is where
+			// the body ends, and the layered graph may not have the next declaration
+			// that body_at would stop before
+			.mods, .library { g.library_body(site.s) }
+		}
+	}
+	if rest.len > 0 {
+		out << '… (+${rest.len} more): ${rest.join(', ')}'
+	}
+	return out.join('\n\n')
+}
+
 // explain_id summarizes the declaration `id`; with `uncertain`, the call sites of its
 // name that couldn't be put on one of its declarations as well, which a list of all
-// of them leaves out.
+// of them leaves out. A `C.` function or type alias that several files declare has each of
+// those declarations listed as well (binding_sites).
 fn (g Graph) explain_id(id string, uncertain bool) string {
 	idx := g.index()
 	node := id
@@ -1465,7 +1689,14 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 
 	mark := if idx.is_base(id) || id in idx.lib_by_id { ' [library]' } else { '' }
 	mut out := ['${s.kind.str()} ${s.name}  (${s.loc()})${mark}${s.build_mark()}', s.render()]
-	others := g.other_builds(s)
+	// a binding's declarations include the ones other builds compile
+	copies := g.binding_copies(s)
+	sites := binding_sites(copies)
+	// the callers and users of a binding are those of all its copies
+	mut all_ids := [id]
+	all_ids << copies.map(it.s.id)
+	ids := uniq(all_ids)
+	others := if sites.len > 0 { []string{} } else { g.other_builds(s) }
 	if others.len > 0 {
 		out << 'other builds  : ' + others.join(', ')
 	}
@@ -1481,6 +1712,18 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 		}
 		out << d
 	}
+	// after the doc comment, which is the shown declaration's alone
+	if sites.len > 1 {
+		out << 'declarations  : ${sites.len}'
+		for i, site in sites {
+			if i == explain_list_cap {
+				out << '  … (+${sites.len - i} more)'
+				break
+			}
+			from := if site.origin == .own { '' } else { ' [library]' }
+			out << '  ${site.s.signature}  (${site.s.loc()})${from}${site.s.build_mark()}'
+		}
+	}
 
 	mut calls := CallList{}
 	mut called_by := CallList{}
@@ -1493,44 +1736,46 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 	mut any_comptime := false
 	mut any_lowered := false
 	mut any_field := false
-	for e in idx.edges_of(id) {
-		if e.from == id {
-			match e.kind {
-				.calls {
-					fmark := field_mark(idx, e.to)
-					calls.add(label(idx, e.to) + fmark + prov_suffix(e.provenance), e.lines,
-						e.build)
-					any_inferred = any_inferred || e.provenance == .inferred
-					any_comptime = any_comptime || e.provenance == .comptime
-					any_lowered = any_lowered || e.provenance == .lowered
-					any_field = any_field || fmark != ''
+	for gid in ids {
+		for e in idx.edges_of(gid) {
+			if e.from == gid {
+				match e.kind {
+					.calls {
+						fmark := field_mark(idx, e.to)
+						calls.add(label(idx, e.to) + fmark + prov_suffix(e.provenance), e.lines,
+							e.build)
+						any_inferred = any_inferred || e.provenance == .inferred
+						any_comptime = any_comptime || e.provenance == .comptime
+						any_lowered = any_lowered || e.provenance == .lowered
+						any_field = any_field || fmark != ''
+					}
+					.defines { defines << label(idx, e.to) }
+					.references {
+						references << label(idx, e.to) + prov_suffix(e.provenance)
+						any_inferred = any_inferred || e.provenance == .inferred
+					}
+					.embeds {
+						embeds << label(idx, e.to) + prov_suffix(e.provenance)
+						any_inferred = any_inferred || e.provenance == .inferred
+					}
+					else {}
 				}
-				.defines { defines << label(idx, e.to) }
-				.references {
-					references << label(idx, e.to) + prov_suffix(e.provenance)
-					any_inferred = any_inferred || e.provenance == .inferred
-				}
-				.embeds {
-					embeds << label(idx, e.to) + prov_suffix(e.provenance)
-					any_inferred = any_inferred || e.provenance == .inferred
-				}
-				else {}
 			}
-		}
-		if e.to == id {
-			match e.kind {
-				.calls {
-					called_by.add(label(idx, e.from) + prov_suffix(e.provenance), e.lines, e.build)
-					any_inferred = any_inferred || e.provenance == .inferred
-					any_comptime = any_comptime || e.provenance == .comptime
-					any_lowered = any_lowered || e.provenance == .lowered
+			if e.to == gid {
+				match e.kind {
+					.calls {
+						called_by.add(label(idx, e.from) + prov_suffix(e.provenance), e.lines, e.build)
+						any_inferred = any_inferred || e.provenance == .inferred
+						any_comptime = any_comptime || e.provenance == .comptime
+						any_lowered = any_lowered || e.provenance == .lowered
+					}
+					.defines { defined_in << label(idx, e.from) }
+					.references {
+						referenced_by << label(idx, e.from) + prov_suffix(e.provenance)
+						any_inferred = any_inferred || e.provenance == .inferred
+					}
+					else {}
 				}
-				.defines { defined_in << label(idx, e.from) }
-				.references {
-					referenced_by << label(idx, e.from) + prov_suffix(e.provenance)
-					any_inferred = any_inferred || e.provenance == .inferred
-				}
-				else {}
 			}
 		}
 	}
@@ -1588,8 +1833,7 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 			// and the base's, from the declarations under a layered graph
 			if !isnil(idx.under) {
 				for e in idx.under.edges {
-					if e.kind == .calls && e.to == s.name && idx.from_under(e.from)
-						&& e.provenance != .undeclared {
+					if e.kind == .calls && e.to == s.name && idx.from_under(e.from) {
 						maybe << label(idx, e.from) + at_lines(e.lines)
 					}
 				}
@@ -1743,23 +1987,24 @@ fn (g Graph) source_root(s Symbol) string {
 // instead of reading a whole file.
 //
 // A name with several declarations is each of their bodies, up to max_bodies, or a
-// list of them to name one from.
+// list of them to name one from. A `C.` function or type alias that several files declare is
+// one name, and each of those declarations is its body, up to explain_list_cap.
 pub fn (g Graph) get_body(node string) string {
 	idx := g.index()
-	ids := g.resolve_all(node)
+	ids := g.named_declarations(node)
 	if ids.len == 0 {
-		if ls := idx.lib_by_id[node] {
-			return g.library_body(ls)
-		}
 		return 'no symbol matches: ${node}'
+	}
+	// a library declaration named by its id, or a copy of a binding only the library has
+	if !idx.has(ids[0]) {
+		if ls := idx.lib_by_id[ids[0]] {
+			return g.binding_body(ls) or { g.library_body(ls) }
+		}
 	}
 	if ids.len > max_bodies {
 		return g.list_declarations(node, ids)
 	}
-	if ids.len > 1 {
-		return ids.map(g.body_of(it)).join('\n\n')
-	}
-	return g.body_of(ids[0])
+	return ids.map(g.body_of(it)).join('\n\n')
 }
 
 // copy_holding is the one of `copies`, the declarations several build files make
@@ -1797,19 +2042,17 @@ fn (g Graph) source_path(s Symbol) ?string {
 	return os.join_path(g.source_root(s), s.file)
 }
 
-// body_of is the source of the declaration `id`.
+// body_of is the source of the declaration `id`, or of each declaration of a binding
+// (binding_body).
 fn (g Graph) body_of(id string) string {
 	idx := g.index()
 	s := idx.symbol(id) or { return 'no symbol matches: ${id}' }
+	if bodies := g.binding_body(s) {
+		return bodies
+	}
 	path := g.source_path(s) or { return 'cannot read ${s.file}: no library root' }
-	src := os.read_file(path) or { return 'cannot read ${s.file}: ${err}' }
-	// a CRLF file (a Windows checkout with core.autocrlf) would otherwise
-	// leave a `\r` on every line, and the closing-brace checks below would
-	// never match
-	lines := src.replace('\r\n', '\n').split('\n')
 	// the file's text as the extract read it: a change since then means the
 	// captured line range may no longer be this declaration's
-	mut drift := ''
 	recorded := if idx.from_under(s.id) {
 		g.base.under.file_hashes[s.file] or { '' }
 	} else if s.id in idx.mods {
@@ -1817,13 +2060,26 @@ fn (g Graph) body_of(id string) string {
 	} else {
 		g.file_hashes[s.file] or { '' }
 	}
+	return g.body_at(s, path, recorded, g.symbols_of(s.file))
+}
+
+// body_at is the source of the declaration `s`, read from `path`; `recorded` is the
+// hash of that file's text as the extract read it, or ''; `siblings` are the
+// declarations of that file (decl_end).
+fn (g Graph) body_at(s Symbol, path string, recorded string, siblings []Symbol) string {
+	src := os.read_file(path) or { return 'cannot read ${s.file}: ${err}' }
+	// a CRLF file (a Windows checkout with core.autocrlf) would otherwise
+	// leave a `\r` on every line, and the closing-brace checks below would
+	// never match
+	lines := src.replace('\r\n', '\n').split('\n')
+	mut drift := ''
 	if recorded != '' {
 		if recorded != text_hash(src) {
 			drift = '// ${s.file} has changed since the graph was built, so this body may not match it\n'
 		}
 	}
 	start := if s.line > 0 { s.line - 1 } else { 0 }
-	end := decl_end(lines, s, g.symbols_of(s.file))
+	end := decl_end(lines, s, siblings)
 	if start >= lines.len {
 		return '(no source)'
 	}

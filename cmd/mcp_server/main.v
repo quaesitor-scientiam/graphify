@@ -787,7 +787,7 @@ fn tool_list() []mcp.Tool {
 			'node': prop('string', 'symbol name or id')
 		}, ['node'])),
 		tool('get_body',
-			'Return the source of ONE declaration by name, read by line range — fetch a single function/struct/const instead of reading the whole file.', schema({
+			'Return the source of ONE declaration by name, read by line range — fetch a single function/struct/const instead of reading the whole file. A C. function or type alias that several files declare returns each declaration.', schema({
 			'node': prop('string', 'symbol name or id')
 		}, ['node'])),
 		tool('overview',

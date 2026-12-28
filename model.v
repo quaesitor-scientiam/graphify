@@ -229,6 +229,10 @@ pub mut:
 	// modules' follow them
 	own  int
 	mods map[string]bool
+	// bindings are the modules' declarations of C functions and type aliases that the
+	// project or vlib declares too: none of the graph's symbols, as they resolve
+	// nothing, and only listed among a name's declarations (binding_sites)
+	bindings []Symbol
 }
 
 // Library is the part of the standard library and of installed modules that a

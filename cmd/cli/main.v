@@ -14,7 +14,8 @@ usage:
   graphify query   <text> [opts]           traverse from matching symbols (token-bounded)
   graphify path    <A> <B>                 shortest path between two symbols
   graphify explain <symbol>                summarize a symbol and its relationships
-  graphify body    <symbol>                print only that declaration body
+  graphify body    <symbol>                print only that declaration body (every one of
+                                            a shared C. function or type alias)
   graphify neighbors <symbol>              list the symbols directly linked to it
   graphify skeleton <path>                 print a body-less skeleton of <path>
   graphify merge-graphs <a.json> <b.json> [more.json...] [--out F] [--labels a,b,...]
