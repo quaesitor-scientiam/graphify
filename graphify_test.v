@@ -25401,6 +25401,94 @@ fn test_the_copies_of_a_c_binding_are_the_functions_of_that_name_alone() {
 	assert g.get_body('C.nothing') == 'no symbol matches: C.nothing'
 }
 
+// the footnote's command has to find the declarations just explained; the short name of a C
+// function also finds a V function that has it
+fn test_the_footnote_of_a_c_binding_asks_for_it_by_its_c_name() {
+	g := build_graph(Options{
+		root: write_tree('footnote_c_name', {
+			'm/a.v': 'module m\n\nfn C.ord()\n'
+			'n/n.v': 'module n\n\npub fn ord() {}\n'
+		})
+	})
+	ex := g.explain('C.ord')
+	assert ex.ends_with('\n(use `get_body C.ord` to read its source)'), ex
+	assert g.get_body('C.ord') == '// m/a.v:3-3\nfn C.ord()', g.get_body('C.ord')
+	// a V function keeps its short name
+	assert g.explain('n.ord').ends_with('\n(use `get_body ord` to read its source)')
+	// and each copy of a split binding asks for the name they share
+	split := build_graph(Options{
+		root: write_tree('footnote_split', {
+			'm/a_test.v': 'module m\n\nfn C.dup()\n\nfn C.duplicate()\n'
+			'm/b_test.v': 'module m\n\nfn C.dup()\n\nfn C.duplicate()\n'
+		})
+	})
+	dups := '// m/a_test.v:3-3\nfn C.dup()\n\n// m/b_test.v:3-3\nfn C.dup()'
+	assert split.explain('C.dup').ends_with('\n(use `get_body C.dup` to read its source)'), split.explain('C.dup')
+	assert split.get_body('C.dup') == dups, split.get_body('C.dup')
+	// a merged graph's label stays on the name; it may be any text, the `@` that a copy's id
+	// has before its file included
+	two := build_graph(Options{
+		root: write_tree('footnote_merged', {
+			'm/a.v': 'module m\n\nfn C.ord()\n\nfn C.abc()\n'
+		})
+	})
+	for label in ['plain', 'pkg@1'] {
+		merged := merge_graphs([two], [label])
+		shown := merged.explain('${label}::C.ord')
+		assert shown.ends_with('\n(use `get_body ${label}::C.ord` to read its source)'), shown
+		assert !shown.contains('declarations'), shown
+		body := merged.get_body('${label}::C.ord')
+		assert body == '// m/a.v:3-3\nfn C.ord()', body
+		copies := merge_graphs([split], [label])
+		asked := copies.explain('${label}::C.dup')
+		assert asked.ends_with('\n(use `get_body ${label}::C.dup` to read its source)'), asked
+		assert asked.contains('declarations  : 2\n'), asked
+		assert copies.get_body('${label}::C.dup') == dups, copies.get_body('${label}::C.dup')
+	}
+	// and each label of a merge of a merge is one of them
+	nested := merge_graphs([merge_graphs([two], ['pkg@1'])], ['out'])
+	deep := nested.explain('out::pkg@1::C.ord')
+	assert deep.ends_with('\n(use `get_body out::pkg@1::C.ord` to read its source)'), deep
+	assert !deep.contains('declarations'), deep
+	assert nested.get_body('out::pkg@1::C.ord') == '// m/a.v:3-3\nfn C.ord()'
+	// by its short name, each source's declaration is one of its own
+	both := merge_graphs([two, two], ['pkg@1', 'pkg@2'])
+	assert both.get_body('ord').count('fn C.ord()') == 2, both.get_body('ord')
+	// the CLI's command is pasted into a shell, so it keeps a label only of shell_plain_chars
+	// that starts with neither `@` nor `-`, as PowerShell does not pass on every such word as
+	// written; otherwise it asks by the short name
+	for label in ['my proj', 'R&D', 'proj(1)', 'a;b', r'x$y', "it's", '*', 'é', '@types',
+		'-x.y', '@a b'] {
+		mut marked := merge_graphs([two], [label])
+		assert marked.explain('${label}::C.ord').ends_with('\n(use `get_body ${label}::C.ord` to read its source)')
+		marked.cli = true
+		short := marked.explain('${label}::C.ord')
+		assert short.ends_with('\n(use `graphify body ord` to read its source)'), short
+		assert marked.get_body('ord') == '// m/a.v:3-3\nfn C.ord()', marked.get_body('ord')
+	}
+	every_plain := 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:@-'
+	for label in ['pkg', every_plain, 'pkg@1', 'a-b.c', '_x'] {
+		mut kept := merge_graphs([two], [label])
+		kept.cli = true
+		long := kept.explain('${label}::C.ord')
+		assert long.ends_with('\n(use `graphify body ${label}::C.ord` to read its source)'), long
+	}
+	// inside a word both are plain text
+	mut inner := merge_graphs([merge_graphs([two], ['@types'])], ['out'])
+	inner.cli = true
+	within := inner.explain('out::@types::C.ord')
+	assert within.ends_with('\n(use `graphify body out::@types::C.ord` to read its source)'), within
+	// a graph edited by hand may hold a function without a name
+	bare := Graph{
+		symbols: [Symbol{
+			id:   'm'
+			kind: .function
+		}]
+		cli:     true
+	}
+	assert bare.explain('m').ends_with('\n(use `graphify body ` to read its source)'), bare.explain('m')
+}
+
 fn test_a_c_binding_only_the_library_has_split_is_shown_as_one() {
 	g := Graph{
 		symbols: [split_copy('ord', 'vlib/dd/d.v', .struct_)]
@@ -25408,6 +25496,7 @@ fn test_a_c_binding_only_the_library_has_split_is_shown_as_one() {
 			symbols: [split_copy('ord', 'vlib/aa/a.v', .function),
 				split_copy('ord', 'vlib/bb/b.v', .function),
 				split_copy('other', 'vlib/aa/a.v', .function),
+				split_copy('order', 'vlib/aa/a.v', .function),
 				split_copy('ord', 'vlib/cc/c.v', .struct_)]
 		}
 	}

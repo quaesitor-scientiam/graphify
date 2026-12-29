@@ -1503,7 +1503,9 @@ fn is_binding(s Symbol) bool {
 // of each copy, which it does for all of them when a main program declares the name, or two
 // test files do.
 fn binding_key(id string) string {
-	return id.all_before('@')
+	// a merged graph's labels come before the name, and may hold an `@` of their own
+	name := id.all_after_last('::')
+	return id[..id.len - name.len] + name.all_before('@')
 }
 
 // named_declarations is what `node` names to explain and get_body: the copies of a C
@@ -1677,6 +1679,10 @@ fn (g Graph) binding_body(s Symbol) ?string {
 	}
 	return out.join('\n\n')
 }
+
+// shell_plain_chars may stand unquoted in a word of a command pasted into zsh, bash, cmd.exe
+// or PowerShell; a word that starts with `@` or `-` is one PowerShell may not pass on as written
+const shell_plain_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:@-'
 
 // explain_id summarizes the declaration `id`; with `uncertain`, the call sites of its
 // name that couldn't be put on one of its declarations as well, which a list of all
@@ -1852,7 +1858,14 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 		}
 	}
 	if s.kind in [SymbolKind.function, .method, .struct_] {
-		out << '(use `${g.command('get_body')} ${s.name}` to read its source)'
+		// a binding by its C name: a V function may have the short name too
+		mut ask := if is_binding(s) { binding_key(s.id) } else { s.name }
+		// the CLI's command is pasted into a shell, and a merge label may be any text. PowerShell
+		// reads a leading `@` as splatting, and splits a word such as `-x.y`
+		if g.cli && (!ask.contains_only(shell_plain_chars) || ask.starts_with('@') || ask.starts_with('-')) {
+			ask = s.name
+		}
+		out << '(use `${g.command('get_body')} ${ask}` to read its source)'
 	}
 	return out.join('\n')
 }
