@@ -183,6 +183,30 @@ fn unimported() int {
 	assert const_users(g, 'stranger.lonely') == []
 }
 
+fn test_a_selected_function_is_no_constant_of_its_name() {
+	g := const_graph({
+		'm/m.v':         'module m
+
+pub fn top() {}
+'
+		'builtin/int.v': 'module builtin
+
+pub const top = 30
+'
+		'a/a.v':         'module a
+
+import m { top }
+
+fn run(f fn ()) {}
+
+fn passed() {
+	run(top)
+}
+'
+	})
+	assert const_users(g, 'builtin.top') == []
+}
+
 fn test_a_local_that_hides_a_constant_is_no_use_of_it() {
 	g := const_graph({
 		'a/a.v': 'module a
