@@ -1918,6 +1918,10 @@ fn (mut f V3File) extract_type(id flat.NodeId, mut syms []Symbol, mut edges []Ed
 	mut rseen := map[string]bool{}
 	for t in parts {
 		f.add_type_ref(tid, t, mut edges, mut rseen)
+	}
+	// sizes are read from the types as written: fn_type_parts splits `[n + 1]int` on its spaces
+	written := if variants.len > 0 { variants.map(f.node(it).value_text()) } else { [n.typ_text()] }
+	for t in written {
 		f.add_size_uses(tid, t, line, mut edges)
 	}
 }

@@ -951,3 +951,125 @@ enum E {
 	})
 	assert const_users(g, 'a.size') == ['a.E [6, 7]']
 }
+
+fn test_a_size_in_a_function_types_parameters_is_a_use_of_the_alias() {
+	g := const_graph({
+		'a/a.v': 'module a
+
+const rows = 4
+
+const cols = 2
+
+type Bare = fn ([rows * 2]u8)
+
+type Two = fn ([cols + 1]int, int) [rows - 1]u8
+
+type Sum = [cols * 3]int | string
+'
+	})
+	assert const_users(g, 'a.rows') == ['a.Bare [7]', 'a.Two [9]']
+	assert const_users(g, 'a.cols') == ['a.Sum [11]', 'a.Two [9]']
+}
+
+fn test_a_constant_of_a_submodule_named_as_it_makes_the_link_inferred() {
+	// the ids are a.size and a.size.x.size: the one begins the other
+	g := const_graph({
+		'a/a.v':        'module a
+
+const size = 1
+
+fn used() int {
+	return size
+}
+'
+		'a/size/x/s.v': 'module x
+
+const size = 2
+'
+	})
+	assert const_users(g, 'a.size') == ['a.used [6]']
+	found := g.edges.filter(it.to == 'a.size' && it.kind == .references)
+	assert found.len == 1
+	assert found[0].provenance == .inferred
+}
+
+fn test_a_constant_whose_id_begins_as_a_shared_one_is_still_linked() {
+	g := const_graph({
+		'one.v': 'module main
+
+const size = 1
+
+fn main() {}
+'
+		'two.v': 'module main
+
+const size = 2
+
+const size_max = 3
+
+fn main() {
+	println(size_max)
+}
+'
+	})
+	assert const_users(g, 'main.size_max') == ['main.main@two.v [8]']
+}
+
+fn test_an_import_wins_over_the_modules_own_name() {
+	// V rejects such an import, so this only pins which one is read
+	g := const_graph({
+		'x/a/x.v': 'module a
+
+pub const size = 1
+'
+		'a/a.v':   'module a
+
+import x.a
+
+const size = 2
+
+fn used() int {
+	return a.size
+}
+'
+	})
+	assert const_users(g, 'x.a.size') == ['a.used [8]']
+	assert const_users(g, 'a.size') == []
+}
+
+fn test_a_modules_own_constant_wins_over_builtins() {
+	g := const_graph({
+		'builtin/int.v': 'module builtin
+
+pub const top = 1
+'
+		'a/a.v':         'module a
+
+const top = 2
+
+fn used() int {
+	return top
+}
+'
+	})
+	assert const_users(g, 'a.top') == ['a.used [6]']
+	assert const_users(g, 'builtin.top') == []
+}
+
+fn test_a_constant_sizing_an_array_in_a_nested_anonymous_struct_is_used() {
+	g := const_graph({
+		'a/a.v': 'module a
+
+const deep = 2
+
+struct Outer {
+	mid struct {
+		low struct {
+			cells [deep]int
+		}
+	}
+}
+'
+	})
+	assert const_users(g, 'a.deep').len == 1
+}
