@@ -129,6 +129,8 @@ fn generic_is_no_size[T](m map[string]T) Box[string] {}
 	assert g.edges.filter(it.to == 'a.string' || it.to.starts_with('const\x00')).len == 0
 }
 
+// V rejects `import m { picked }` of a constant; graphify reads it all the same, and the
+// row pins that a selected name is looked up in its module.
 fn test_a_constant_of_an_imported_module_has_an_edge_however_it_is_named() {
 	g := const_graph({
 		'm/m.v':               'module m

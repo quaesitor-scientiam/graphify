@@ -10,8 +10,8 @@ import v.flat
 const const_use = 'const\x00'
 
 // record_const_use records the candidate the node `n` is, if it is one: a name that is no
-// local, or `mod.name` through an import. A call's callee is none (the call is the edge),
-// nor is a name a `:=` declares.
+// local, or `mod.name` through an import or with the file's own module. A call's callee is
+// none (the call is the edge), nor is a name a `:=` declares.
 fn (mut f V3File) record_const_use(id flat.NodeId, n &flat.Node, kids []flat.NodeId, ctx V3CallCtx, mut edges []Edge) {
 	match n.kind {
 		.call {
@@ -67,7 +67,10 @@ fn (mut f V3File) record_const_use(id flat.NodeId, n &flat.Node, kids []flat.Nod
 	}
 }
 
-// imported_name is `name` with its module's path when a selective import brings it in.
+// imported_name is `name` with its module's path when a selective import brings it in. V
+// rejects such an import of a constant, so in code V accepts the name is a function's or a
+// type's: qualified, it is looked up in that module, not among the constants of the file's
+// module and builtin's.
 fn (f &V3File) imported_name(name string) string {
 	if path := f.selected[name] {
 		return path + '.' + name
