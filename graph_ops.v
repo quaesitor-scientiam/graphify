@@ -1777,7 +1777,9 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 					}
 					.defines { defined_in << label(idx, e.from) }
 					.references {
-						referenced_by << label(idx, e.from) + prov_suffix(e.provenance)
+						// a constant's uses are listed with their lines
+						used_at := if s.kind == .constant { at_lines(e.lines) } else { '' }
+						referenced_by << label(idx, e.from) + prov_suffix(e.provenance) + used_at
 						any_inferred = any_inferred || e.provenance == .inferred
 					}
 					else {}
