@@ -129,6 +129,279 @@ fn generic_is_no_size[T](m map[string]T) Box[string] {}
 	assert g.edges.filter(it.to == 'a.string' || it.to.starts_with('const\x00')).len == 0
 }
 
+fn test_the_size_in_an_embedded_structs_type_argument_is_a_use() {
+	g := const_graph({
+		'a/a.v': 'module a
+
+const size = 4
+
+struct Box[T] {
+	v T
+}
+
+struct S {
+	Box[[size]int]
+}
+'
+	})
+	assert const_users(g, 'a.size') == ['a.S [10]']
+}
+
+fn test_the_size_in_a_receivers_type_argument_is_a_use() {
+	g := const_graph({
+		'a/a.v': 'module a
+
+const size = 4
+
+struct Box[T] {
+	v T
+}
+
+fn (b Box[[size]int]) show() {}
+'
+	})
+	assert const_users(g, 'a.size') == ['a.Box[[size]int].show [9]']
+}
+
+// the id of a `main` file in a folder is the folder's, but its module is still `main`, with
+// or without a module clause
+fn test_a_constant_a_main_file_in_a_folder_names_through_main_is_a_use() {
+	g := const_graph({
+		'cmd/one/a.v': 'module main
+
+const size = 4
+
+fn main() {
+	println(main.size)
+}
+'
+		'cmd/two/b.v': 'const count = 4
+
+fn main() {
+	println(main.count)
+}
+'
+	})
+	assert const_users(g, 'cmd.one.size') == ['cmd.one.main [6]']
+	assert const_users(g, 'cmd.two.count') == ['cmd.two.main [4]']
+}
+
+// `registry.value` is the global's field, and `one.size` in a `main` file is the field of
+// the global `one`: `one` is the folder's name, not the module's
+fn test_a_name_that_is_not_the_files_module_is_no_way_to_its_constant() {
+	g := const_graph({
+		'x/held/a.v':  'module registry
+
+struct Record {
+	value int
+}
+
+__global registry = Record{}
+
+const value = 42
+
+fn read() int {
+	return registry.value
+}
+'
+		'cmd/one/b.v': 'module main
+
+const size = 4
+
+__global one = Box{}
+
+fn main() {
+	println(one.size)
+	println(main.size)
+}
+'
+	})
+	assert const_users(g, 'x.held.value') == []
+	assert const_users(g, 'cmd.one.size') == ['cmd.one.main [9]']
+}
+
+// V reads `registry.value` as the global's field there, in whichever file of the module
+// declares it; a bare name is still the constant
+fn test_a_global_named_like_its_module_hides_the_way_to_a_constant_through_it() {
+	g := const_graph({
+		'registry/a.v': 'module registry
+
+__global registry = Record{}
+
+pub const value = 42
+'
+		'registry/b.v': 'module registry
+
+fn through_global() int {
+	return registry.value
+}
+
+fn bare() int {
+	return value
+}
+'
+		'other/c.v':    'module other
+
+__global count = 0
+
+const limit = 3
+
+fn own() int {
+	return other.limit
+}
+'
+		'main.v':       'module main
+
+import registry
+
+fn main() {
+	println(registry.value)
+}
+'
+	})
+	assert const_users(g, 'registry.value') == ['main.main [6]', 'registry.bare [8]']
+	assert const_users(g, 'other.limit') == ['other.own [8]']
+}
+
+// a `_test.v` with no module clause is of module `main`, which says nothing about the
+// files of the folder that declare another module
+fn test_a_main_test_file_in_the_folder_does_not_unhide_a_modules_constant() {
+	g := const_graph({
+		'registry/a.v':      'module registry
+
+__global registry = Record{}
+
+pub const value = 42
+
+fn through_global() int {
+	return registry.value
+}
+'
+		'registry/x_test.v': 'fn test_x() {}
+'
+	})
+	assert const_users(g, 'registry.value') == []
+}
+
+// `main.size` sizes an array in a `main` file in a folder, and `a.size` in module `x.a`
+// is that module's own, not the constant of another module that ends in `a`
+fn test_a_size_named_through_the_files_own_module_is_that_modules() {
+	g := const_graph({
+		'cmd/one/a.v': 'module main
+
+const size = 4
+
+struct S {
+	b [main.size]int
+}
+
+fn param(x [main.size]int) {}
+
+fn literal() {
+	_ := [main.size]int{}
+}
+'
+		'x/a/b.v':     'module a
+
+const size = 4
+
+struct T {
+	b [a.size]int
+	// `q` is no import of this file
+	c [q.count]int
+}
+'
+		'z/q/d.v':     'module q
+
+pub const count = 6
+'
+		'y/a/c.v':     'module a
+
+const size = 5
+'
+	})
+	assert const_users(g, 'cmd.one.size') == ['cmd.one.S [6]', 'cmd.one.literal [12]',
+		'cmd.one.param [9]']
+	assert const_users(g, 'x.a.size') == ['x.a.T [6]']
+	assert const_users(g, 'y.a.size') == []
+	assert const_users(g, 'z.q.count') == []
+}
+
+// V compiles the tests of a folder named unlike their module, and reads the module's name
+fn test_a_files_own_name_is_its_module_clauses_not_its_folders() {
+	g := const_graph({
+		'held/a.v':  'module registry
+
+const value = 42
+
+fn read() int {
+	return registry.value
+}
+'
+		'other/b.v': 'module registry
+
+__global registry = Record{}
+
+const limit = 3
+
+fn read() int {
+	return registry.limit
+}
+'
+	})
+	assert const_users(g, 'held.value') == ['held.read [6]']
+	assert const_users(g, 'other.limit') == []
+}
+
+// a type an enum's value names has no edge from the enum
+fn test_an_enum_has_edges_only_to_the_constants_its_values_name() {
+	g := const_graph({
+		'a/a.v': 'module a
+
+const base = 1
+
+struct Foo {
+	x int
+}
+
+enum Color {
+	red = base + int(sizeof(Foo))
+}
+'
+	})
+	assert g.edges.filter(it.from == 'a.Color').map(it.to) == ['a.base']
+}
+
+// V3 writes a fixed array parameter of a function type as `x[size] int`
+fn test_a_size_of_a_named_parameter_of_a_function_type_is_a_use() {
+	g := const_graph({
+		'a/a.v': 'module a
+
+const size = 4
+
+type Alias = fn (x [size]int)
+
+struct S {
+	cb fn (a int, b [size][size]int) = unsafe { nil }
+}
+
+fn takes(cb fn (mut c [size]int)) {}
+
+fn gives() ?fn (x [size]int) {
+	return none
+}
+'
+	})
+	assert const_users(g, 'a.size') == ['a.Alias [5]', 'a.S [8]', 'a.gives [13]', 'a.takes [11]']
+}
+
+fn test_only_a_sizing_bracket_is_read_in_a_function_types_parameters() {
+	assert size_names('fn(x[k] int)') == ['k']
+	assert size_names('fn(a int, b[m.k] [n]u8)') == ['m.k', 'n']
+	assert size_names('fn(x[sizeof([n]int)] int)') == ['sizeof', 'n', 'int']
+	assert size_names('fn(x Box[Foo], m map[string]int) Box[Foo]') == []
+}
+
 // V rejects `import m { picked }` of a constant; graphify reads it all the same, and the
 // row pins that a selected name is looked up in its module.
 fn test_a_constant_of_an_imported_module_has_an_edge_however_it_is_named() {

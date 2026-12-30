@@ -115,6 +115,8 @@ mut:
 	// real_path is the file on disk, for resolve_import; '' for text
 	real_path string
 	mod_id    string
+	// declared is the module name the file states, `main` when it states none
+	declared string
 	// imports maps each name an import is used by in code (its alias, or the
 	// last segment of its path) to the module's resolved path (resolve_import),
 	// `geometry` -> `v.tests.geometry`
@@ -858,6 +860,7 @@ fn (mut f V3File) extract(root flat.NodeId) ([]Symbol, []Edge) {
 		}
 	}
 	f.mod_id = module_id(f.rel, declared)
+	f.declared = declared
 	mod_id := f.mod_id
 	syms << Symbol{
 		id:        mod_id
@@ -1481,6 +1484,7 @@ fn (mut f V3File) extract_fn(id flat.NodeId, mut syms []Symbol, mut edges []Edge
 	mut rseen := map[string]bool{}
 	if is_method {
 		f.add_type_ref(fid, recv_typ, mut edges, mut rseen)
+		f.add_size_uses(fid, f.node(params[0]).typ_text(), line, mut edges)
 	}
 	for i := start; i < params.len; i++ {
 		pn := f.node(params[i])
@@ -1635,6 +1639,8 @@ fn (mut f V3File) extract_struct(id flat.NodeId, mut syms []Symbol, mut edges []
 				file: f.rel
 			}
 			add_ref(sid, f.type_ref(embedded), f.rel, mut edges, mut rseen)
+			// `Base[[size]int]` sizes an array in its type argument
+			f.add_size_uses(sid, embedded, f.line_of(fd.pos.offset), mut edges)
 			// a default `Base = value` is also the field its calls are made from, so it
 			// continues below as before; only a written type, `Base Type`, ends here
 			if fd.typ_text() != '' {
