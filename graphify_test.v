@@ -25033,9 +25033,10 @@ fn test_explain_prints_each_relation_on_its_own_line() {
 	assert g.explain_id('m.f', false) == 'fn f  (a.v:1)\nsig m.f { ... }   // a.v:1\n  | one\n  | two\ndefined in    : p (a.v:6)\ndefines       : d (a.v:3)\nembeds        : e (a.v:4)\nreferences    : r (a.v:5)\nreferenced by : q (a.v:7)\ncalls         : g (a.v:2)\ncalled by     : c (a.v:8)\n(use `get_body f` to read its source)'
 }
 
-// the module is shown from one of its files, here not the one that declares the function. The ids
-// are a merged graph's, whose source label is no part of the module's name
-fn test_explain_names_the_defining_module_without_a_location() {
+// the module's symbol is from one of its files, here not the one that declares the function, and
+// the line names the declaration's. The ids are a merged graph's, whose source label is no part
+// of the module's name
+fn test_explain_names_the_defining_module_with_the_declaring_file() {
 	g := Graph{
 		symbols: [Symbol{
 			...explain_sym('one::p.m', .mod_, 1)
@@ -25044,36 +25045,47 @@ fn test_explain_names_the_defining_module_without_a_location() {
 		}, explain_sym('one::p.m.f', .function, 2)]
 		edges:   [explain_edge('one::p.m', 'one::p.m.f', .defines, .extracted)]
 	}
-	assert g.explain_id('one::p.m.f', false) == 'fn f  (a.v:2)\nsig one::p.m.f { ... }   // a.v:2\ndefined in    : p.m\n(use `get_body f` to read its source)'
+	assert g.explain_id('one::p.m.f', false) == 'fn f  (a.v:2)\nsig one::p.m.f { ... }   // a.v:2\ndefined in    : p.m (a.v)\n(use `get_body f` to read its source)'
 	// and a library's module keeps its mark
 	base := Graph{
 		...g
 		symbols: g.symbols.map(Symbol{
 			...it
-			file: 'vlib/m/a.v'
+			file: 'vlib/m/' + it.file
 		})
 	}
 	layered := layer_graph(Graph{
 		symbols: [explain_sym('p.g', .function, 3)]
 	}, base)
-	assert layered.explain_id('one::p.m.f', false).contains('\ndefined in    : p.m [library]\n'), layered.explain_id('one::p.m.f',
+	assert layered.explain_id('one::p.m.f', false).contains('\ndefined in    : p.m (vlib/m/a.v) [library]\n'), layered.explain_id('one::p.m.f',
 		false)
 	// as does a module from VMODULES, which the layer holds itself
 	file := 'vmodules/ext/a.v'
+	other := 'vmodules/ext/z.v'
 	ext := layer_graph(Graph{
 		symbols: [explain_sym('p.g', .function, 3)]
 		edges:   [explain_edge('ext', 'ext.f', .defines, .extracted)]
 		library: Library{
 			symbols: [Symbol{
 				...explain_sym('ext', .mod_, 1)
-				file: file
+				file: other
 			}, Symbol{
 				...explain_sym('ext.f', .function, 2)
 				file: file
 			}]
 		}
 	}, base)
-	assert ext.explain_id('ext.f', false).contains('\ndefined in    : ext [library]\n'), ext.explain_id('ext.f',
+	assert ext.explain_id('ext.f', false).contains('\ndefined in    : ext (vmodules/ext/a.v) [library]\n'), ext.explain_id('ext.f',
+		false)
+	// a declaration that has no file leaves the module's name alone
+	bare := Graph{
+		...g
+		symbols: g.symbols.map(Symbol{
+			...it
+			file: ''
+		})
+	}
+	assert bare.explain_id('one::p.m.f', false).contains('\ndefined in    : p.m\n'), bare.explain_id('one::p.m.f',
 		false)
 }
 
@@ -25792,4 +25804,323 @@ fn test_copy_holding_passes_over_a_copy_whose_file_is_gone() {
 	}
 	held := g.copy_holding(copies, [2]) or { Symbol{} }
 	assert held.file == 'here.v', held.str()
+}
+
+// a binding is declared by several modules, each in its own files, and only one copy is shown
+fn test_explain_gives_each_binding_definer_its_own_declaring_files() {
+	mut symbols := []Symbol{}
+	for m in ['a', 'b', 'c'] {
+		symbols << Symbol{
+			...explain_sym(m, .mod_, 1)
+			file: 'z.v'
+		}
+	}
+	for at in ['a:a/a_nix.c.v', 'a:a/a_windows.c.v', 'b:b/b.c.v'] {
+		symbols << Symbol{
+			...explain_sym('C.puts', .function, 3)
+			parent: at.all_before(':')
+			file:   at.all_after(':')
+		}
+	}
+	g := Graph{
+		symbols: symbols
+		edges:   ['a', 'b', 'c'].map(explain_edge(it, 'C.puts', .defines, .extracted))
+	}
+	out := g.explain_id('C.puts', false)
+	assert out.contains('\ndefined in    : a (a/a_nix.c.v), a (a/a_windows.c.v), b (b/b.c.v), c\n'), out
+	// the same for a binding declared once
+	one := Graph{
+		...g
+		symbols: symbols.filter(it.kind == .mod_ || it.file == 'a/a_nix.c.v')
+	}
+	single := one.explain_id('C.puts', false)
+	assert single.contains('\ndefined in    : a (a/a_nix.c.v), b, c\n'), single
+}
+
+// a struct and the module of a subfolder with its name share an id, and either may be the shown one
+fn test_explain_tells_a_struct_from_a_module_that_shares_its_id() {
+	structure := Symbol{
+		...explain_sym('app.Config', .struct_, 4)
+		parent: 'app'
+		file:   'app/A.v'
+	}
+	folder := Symbol{
+		...explain_sym('app.Config', .mod_, 1)
+		name: 'app.Config'
+		file: 'app/Config/c.v'
+	}
+	rest := [
+		Symbol{
+			...explain_sym('app', .mod_, 1)
+			file: 'app/z.v'
+		},
+		Symbol{
+			...explain_sym('app.Config.x', .field, 5)
+			parent: 'app.Config'
+			file:   'app/A.v'
+		},
+		Symbol{
+			...explain_sym('app.Config.m', .method, 6)
+			parent: 'app'
+			file:   'app/A.v'
+		},
+		Symbol{
+			...explain_sym('app.Config.sm', .method, 7)
+			parent: 'app.Config'
+			file:   'app/Config/c.v'
+		},
+		Symbol{
+			...explain_sym('app.Config.other', .function, 8)
+			parent: 'app.Config'
+			file:   'app/Config/d.v'
+		},
+		Symbol{
+			...explain_sym('app.Config.helper', .function, 3)
+			parent: 'app.Config'
+			file:   'app/Config/c.v'
+		},
+	]
+	for shared in [[structure, folder], [folder, structure]] {
+		mut symbols := shared.clone()
+		symbols << rest
+		g := Graph{
+			symbols: symbols
+			edges:   [explain_edge('app', 'app.Config', .defines, .extracted),
+				explain_edge('app.Config', 'app.Config.x', .defines, .extracted),
+				explain_edge('app', 'app.Config.m', .defines, .extracted),
+				explain_edge('app.Config', 'app.Config.sm', .defines, .extracted),
+				explain_edge('app.Config', 'app.Config.other', .defines, .extracted),
+				explain_edge('app.Config', 'app.Config.helper', .defines, .extracted)]
+		}
+		field := g.explain_id('app.Config.x', false)
+		assert field.ends_with('\ndefined in    : Config (app/A.v:4)'), field
+		function := g.explain_id('app.Config.helper', false)
+		assert function.contains('\ndefined in    : app.Config (app/Config/c.v)\n'), function
+		node := g.explain_id('app.Config', false)
+		assert node.contains('\ndefined in    : app (app/A.v)\n'), node
+		method := g.explain_id('app.Config.m', false)
+		assert method.contains('\ndefined in    : app (app/A.v)\n'), method
+		second := g.explain_id('app.Config.other', false)
+		assert second.contains('\ndefined in    : app.Config (app/Config/d.v)\n'), second
+		sub := g.explain_id('app.Config.sm', false)
+		assert sub.contains('\ndefined in    : app.Config (app/Config/c.v)\n'), sub
+	}
+}
+
+// platform files declare one id twice in a module; the line names the shown one's file
+fn test_explain_names_the_shown_declaration_s_file_among_platform_files() {
+	for files in [['a.v', 'b.v'], ['b.v', 'a.v']] {
+		mut symbols := [explain_sym('m', .mod_, 1)]
+		for file in files {
+			symbols << Symbol{
+				...explain_sym('m.f', .function, 2)
+				parent: 'm'
+				file:   file
+			}
+		}
+		g := Graph{
+			symbols: symbols
+			edges:   [explain_edge('m', 'm.f', .defines, .extracted)]
+		}
+		out := g.explain_id('m.f', false)
+		shown := out.all_after('(').all_before(':')
+		assert out.contains('\ndefined in    : m (${shown})\n'), out
+	}
+}
+
+// platform files declare a struct twice; a field is the copy's in its own file
+fn test_explain_names_the_struct_copy_that_declares_the_field() {
+	for files in [['a.v', 'b.v'], ['b.v', 'a.v']] {
+		for own in files {
+			mut symbols := [explain_sym('m', .mod_, 1)]
+			for file in files {
+				symbols << Symbol{
+					...explain_sym('m.P', .struct_, 2)
+					parent: 'm'
+					file:   file
+				}
+			}
+			symbols << Symbol{
+				...explain_sym('m.P.f', .field, 3)
+				parent: 'm.P'
+				file:   own
+			}
+			g := Graph{
+				symbols: symbols
+				edges:   [explain_edge('m.P', 'm.P.f', .defines, .extracted)]
+			}
+			out := g.explain_id('m.P.f', false)
+			assert out.ends_with('\ndefined in    : P (${own}:2)'), out
+		}
+	}
+}
+
+// the branches of a `$if` declare a struct twice in one file; a field is the one's it is written in
+fn test_explain_names_the_struct_branch_that_declares_the_field() {
+	for lines in [[2, 6], [6, 2]] {
+		mut symbols := [explain_sym('m', .mod_, 1)]
+		for line in lines {
+			symbols << Symbol{
+				...explain_sym('m.P', .struct_, line)
+				parent: 'm'
+			}
+		}
+		for name, line in {
+			'f': 2
+			'g': 7
+		} {
+			symbols << Symbol{
+				...explain_sym('m.P.${name}', .field, line)
+				parent: 'm.P'
+			}
+		}
+		g := Graph{
+			symbols: symbols
+			edges:   [explain_edge('m.P', 'm.P.f', .defines, .extracted),
+				explain_edge('m.P', 'm.P.g', .defines, .extracted)]
+		}
+		first := g.explain_id('m.P.f', false)
+		assert first.ends_with('\ndefined in    : P (a.v:2)'), first
+		second := g.explain_id('m.P.g', false)
+		assert second.ends_with('\ndefined in    : P (a.v:6)'), second
+	}
+}
+
+// an id that two definers declare, one of them in two files: each line names its own definer's file
+fn test_explain_takes_the_declaration_the_definer_holds() {
+	mut symbols := [explain_sym('app', .mod_, 1), Symbol{
+		...explain_sym('app.Config', .mod_, 1)
+		name: 'app.Config'
+	}]
+	for at in ['app.Config:app/Config/s.v', 'app:app/A.v', 'app.Config:app/Config/t.v'] {
+		symbols << Symbol{
+			...explain_sym('app.Config.m', .function, 3)
+			parent: at.all_before(':')
+			file:   at.all_after(':')
+		}
+	}
+	g := Graph{
+		symbols: symbols
+		edges:   ['app', 'app.Config'].map(explain_edge(it, 'app.Config.m', .defines, .extracted))
+	}
+	out := g.explain_id('app.Config.m', false)
+	assert out.contains('app (app/A.v)'), out
+}
+
+// an id that only ends like the definer's, as a merged graph's `label::id` does, is another one
+fn test_explain_takes_no_definer_that_only_ends_in_the_id() {
+	mut symbols := [explain_sym('m', .mod_, 1), explain_sym('x.m', .mod_, 1)]
+	for i, parent in ['m', 'x.m'] {
+		symbols << Symbol{
+			...explain_sym('${parent}.P', .struct_, 2 + i)
+			name:   'P'
+			parent: parent
+		}
+	}
+	symbols << Symbol{
+		...explain_sym('m.P.f', .field, 3)
+		parent: 'm.P'
+	}
+	g := Graph{
+		symbols: symbols
+		edges:   [explain_edge('m.P', 'm.P.f', .defines, .extracted)]
+	}
+	out := g.explain_id('m.P.f', false)
+	assert out.ends_with('\ndefined in    : P (a.v:2)'), out
+}
+
+// a definer with no declaration of the kind asked for is the shown one, still with the file
+fn test_explain_names_a_module_that_defines_a_field() {
+	g := Graph{
+		symbols: [Symbol{
+			...explain_sym('m', .mod_, 1)
+			file: 'z.v'
+		}, explain_sym('m.f', .field, 2)]
+		edges:   [explain_edge('m', 'm.f', .defines, .extracted)]
+	}
+	out := g.explain_id('m.f', false)
+	assert out.ends_with('\ndefined in    : m (a.v)'), out
+}
+
+// a type that defines keeps the library mark
+fn test_explain_marks_a_library_type_that_defines() {
+	base := Graph{
+		symbols: [Symbol{
+			...explain_sym('bm.S', .struct_, 2)
+			parent: 'bm'
+		}, Symbol{
+			...explain_sym('bm.S.f', .field, 3)
+			parent: 'bm.S'
+		}]
+		edges:   [explain_edge('bm.S', 'bm.S.f', .defines, .extracted)]
+	}
+	g := layer_graph(Graph{
+		symbols: [explain_sym('p.g', .function, 3)]
+	}, base)
+	out := g.explain_id('bm.S.f', false)
+	assert out.ends_with('\ndefined in    : S (vlib/x.v:2) [library]'), out
+}
+
+// with no declaration of the type in the field's file, the first one is named
+fn test_explain_takes_the_first_type_when_none_is_beside() {
+	g := Graph{
+		symbols: [Symbol{
+			...explain_sym('m.P', .struct_, 2)
+			file: 'b.v'
+		}, Symbol{
+			...explain_sym('m.P', .struct_, 2)
+			file: 'c.v'
+		}, explain_sym('m.P.f', .field, 3)]
+		edges:   [explain_edge('m.P', 'm.P.f', .defines, .extracted)]
+	}
+	out := g.explain_id('m.P.f', false)
+	assert out.ends_with('\ndefined in    : P (b.v:2)'), out
+}
+
+// a definer that is not the shown declaration's parent, and declares the id in two files, is named
+// with the first (a C binding gets each)
+fn test_explain_takes_a_definer_s_first_file() {
+	mut symbols := [explain_sym('app', .mod_, 1), Symbol{
+		...explain_sym('app.Config', .mod_, 1)
+		name: 'app.Config'
+	}]
+	for at in ['app.Config:s.v', 'app.Config:t.v', 'app:A.v'] {
+		symbols << Symbol{
+			...explain_sym('app.Config.m', .function, 3)
+			parent: at.all_before(':')
+			file:   at.all_after(':')
+		}
+	}
+	g := Graph{
+		symbols: symbols
+		edges:   ['app', 'app.Config'].map(explain_edge(it, 'app.Config.m', .defines, .extracted))
+	}
+	out := g.explain_id('app.Config.m', false)
+	assert out.contains('app.Config (s.v)'), out
+}
+
+// the declarations are looked for through the whole graph
+fn test_explain_finds_a_definer_far_down_the_graph() {
+	mut symbols := []Symbol{}
+	for i in 0 .. 9 {
+		symbols << explain_sym('z.f${i}', .function, i + 1)
+	}
+	symbols << Symbol{
+		...explain_sym('m.P', .struct_, 6)
+		parent: 'm'
+	}
+	symbols << Symbol{
+		...explain_sym('m.P', .struct_, 2)
+		parent: 'm'
+	}
+	symbols << Symbol{
+		...explain_sym('m.P.f', .field, 7)
+		parent: 'm.P'
+	}
+	g := Graph{
+		symbols: symbols
+		edges:   [explain_edge('m.P', 'm.P.f', .defines, .extracted)]
+	}
+	out := g.explain_id('m.P.f', false)
+	assert out.ends_with('\ndefined in    : P (a.v:6)'), out
 }

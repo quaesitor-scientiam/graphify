@@ -1775,7 +1775,12 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 						any_comptime = any_comptime || e.provenance == .comptime
 						any_lowered = any_lowered || e.provenance == .lowered
 					}
-					.defines { defined_in << definer_label(idx, e.from) }
+					.defines {
+						definer := g.definer_symbol(idx, e.from, s)
+						for file in g.definer_files(s, copies, e.from) {
+							defined_in << definer_label(idx, e.from, definer, file)
+						}
+					}
 					.references {
 						// a constant's uses are listed with their lines
 						used_at := if s.kind == .constant { at_lines(e.lines) } else { '' }
@@ -1935,16 +1940,62 @@ fn name_of(idx Index, id string) string {
 	return s.name
 }
 
-// definer_label is `label` for what defines a declaration. Each file of a module adds a symbol of the
-// module's id, and the index shows one of them, whose location need not be in the declaration's file,
-// so a module goes by name alone.
-fn definer_label(idx Index, id string) string {
-	s := idx.symbol(id) or { return label(idx, id) }
-	if s.kind != .mod_ {
-		return label(idx, id)
+// same_id is every declaration with the id `id` that all_symbols gives.
+fn (g Graph) same_id(id string) []Symbol {
+	mut out := []Symbol{}
+	for o in g.all_symbols() {
+		if o.id == id {
+			out << o
+		}
 	}
+	return out
+}
+
+// definer_symbol is the declaration with the id `by` that declares `s`. A struct and the module of a
+// subfolder with its name share an id: a field is the type's, anything else, a method too, the
+// module's. Of several such, the nearest at or above `s` in its file.
+fn (g Graph) definer_symbol(idx Index, by string, s Symbol) ?Symbol {
+	field := s.kind == .field
+	fitting := g.same_id(by).filter(field != (it.kind == .mod_))
+	if fitting.len == 0 {
+		return idx.symbol(by)
+	}
+	mut beside := fitting.filter(it.file == s.file && it.line <= s.line)
+	beside.sort(a.line > b.line)
+	return if beside.len > 0 { beside[0] } else { fitting[0] }
+}
+
+// declaring_file is the file where `by` declares `s`'s id: `s`'s own when `s` is the one it declares,
+// or when it declares none.
+fn (g Graph) declaring_file(s Symbol, by string) string {
+	if s.parent == by {
+		return s.file
+	}
+	held := g.same_id(s.id).filter(it.parent == by)
+	return if held.len == 0 { s.file } else { held[0].file }
+}
+
+// definer_files is the files that `by` declares `s` in: for a binding, those of its copies that `by`
+// contains, and one empty name when it contains none of them; else the declaring_file.
+fn (g Graph) definer_files(s Symbol, copies []BindingSite, by string) []string {
+	if copies.len == 0 {
+		return [g.declaring_file(s, by)]
+	}
+	files := copies.filter(it.s.parent == by).map(it.s.file)
+	return if files.len > 0 { files } else { [''] }
+}
+
+// definer_label is `label` for what defines a declaration in `file`. Each file of a module adds a
+// symbol of the module's id, and the index shows one of them, whose location need not be in that
+// file, so a module goes by its name and `file`, without a line.
+fn definer_label(idx Index, id string, definer ?Symbol, file string) string {
+	s := definer or { return label(idx, id) }
 	mark := if idx.is_base(id) { ' [library]' } else { '' }
-	return s.name + mark
+	if s.kind != .mod_ {
+		return '${s.name} (${s.loc()})${mark}'
+	}
+	at := if file == '' { '' } else { ' (${file})' }
+	return s.name + at + mark
 }
 
 // label renders `name (file:line)` for a related symbol, falling back to its raw id.
