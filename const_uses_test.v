@@ -353,6 +353,25 @@ fn read() int {
 	assert const_users(g, 'other.limit') == []
 }
 
+// a candidate is told by its prefix, which no name written in the source can begin with
+fn test_a_reference_to_a_name_that_starts_as_the_candidate_prefix_stays() {
+	g := const_graph({
+		'cli/c.v': 'module cli
+
+pub struct Foo {}
+'
+		'a/a.v':   'module a
+
+import cli
+
+fn takes(x cli.Foo) {}
+'
+	})
+	assert g.edges.filter(it.from == 'a.takes' && it.kind == .references).map(it.to) == [
+		'cli.Foo',
+	]
+}
+
 // a type an enum's value names has no edge from the enum
 fn test_an_enum_has_edges_only_to_the_constants_its_values_name() {
 	g := const_graph({
