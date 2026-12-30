@@ -1775,7 +1775,7 @@ fn (g Graph) explain_id(id string, uncertain bool) string {
 						any_comptime = any_comptime || e.provenance == .comptime
 						any_lowered = any_lowered || e.provenance == .lowered
 					}
-					.defines { defined_in << label(idx, e.from) }
+					.defines { defined_in << definer_label(idx, e.from) }
 					.references {
 						// a constant's uses are listed with their lines
 						used_at := if s.kind == .constant { at_lines(e.lines) } else { '' }
@@ -1933,6 +1933,18 @@ fn capped(items []string) string {
 fn name_of(idx Index, id string) string {
 	s := idx.symbol(id) or { return id }
 	return s.name
+}
+
+// definer_label is `label` for what defines a declaration. Each file of a module adds a symbol of the
+// module's id, and the index shows one of them, whose location need not be in the declaration's file,
+// so a module goes by name alone.
+fn definer_label(idx Index, id string) string {
+	s := idx.symbol(id) or { return label(idx, id) }
+	if s.kind != .mod_ {
+		return label(idx, id)
+	}
+	mark := if idx.is_base(id) { ' [library]' } else { '' }
+	return s.name + mark
 }
 
 // label renders `name (file:line)` for a related symbol, falling back to its raw id.
