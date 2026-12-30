@@ -1456,7 +1456,9 @@ fn resolve_edges(mut g Graph) {
 		// edges from: fn/method (calls, and param/receiver/return-type
 		// references), struct (field-type references and embeds), interface
 		// (embeds), type alias (the types it is built from), and constant, global
-		// and field (the calls in their initializers). Enums are only ever a `to`.
+		// and field (the calls in their initializers). An enum is a `from` only for the
+		// constants its values name,
+		// which are resolved by file (const_cands) and need no site.
 		if s.kind in [SymbolKind.function, .method, .struct_, .interface_, .type_alias, .constant, .global, .field] {
 			mod := decl_mod(s, struct_mod)
 			site_of[s.id] = DeclSite{
@@ -1753,12 +1755,37 @@ fn resolve_edges(mut g Graph) {
 	// record_call keeps one edge per callee and receiver, so two raw edges
 	// can resolve to the same declaration; keep one, `extracted` if either is
 	mut seen_call := map[string]int{}
+	consts_used := const_cands(g.symbols, mains, roots)
 	// the calls slice syntax makes wait for the loop, so that a call the source writes of the
 	// same method, whichever comes first, is the edge they join (see below)
 	mut lowered_calls := []Edge{}
 	for raw in g.edges {
 		if raw.kind == .calls && raw.is_method && raw.to == lowered_slice {
 			lowered_calls << raw
+			continue
+		}
+		if raw.kind == .references && raw.to.starts_with(const_use) {
+			scope := scope_of[raw.file] or { FileScope{} }
+			found := consts_used.find(raw.to[const_use.len..], DeclSite{
+				mod:     scope.mod
+				file:    raw.file
+				is_main: scope.is_main
+				solo:    main_count[scope.mod] == 1
+				no_main: main_count[scope.mod] == 0
+				copy:    copy_of(raw.file, roots)
+			}) or { continue }
+			// one edge per user and constant, with the lines of every use
+			key := '${const_use}${raw.from}\x00${found.id}'
+			if at := seen_call[key] {
+				resolved.add_lines(at, raw)
+			} else {
+				seen_call[key] = resolved.len
+				resolved.push(Edge{
+					...raw
+					to:         found.id
+					provenance: if found.inferred { .inferred } else { .extracted }
+				})
+			}
 			continue
 		}
 		if raw.is_field_use() {

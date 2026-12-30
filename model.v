@@ -133,7 +133,8 @@ pub:
 	// lines are the lines of a `calls` edge's call sites, in the caller's file, in
 	// order: an edge stands for every call of its callee in one declaration. A
 	// `references` edge from a body has the lines its type is named on (add_body_ref
-	// in backend_v.v); one from a signature or a field's type has none. A `reads` or
+	// in backend_v.v); one from a signature or a field's type has none, except one to a
+	// constant that sizes an array there, which has its lines (const_uses.v). A `reads` or
 	// `writes` edge has the lines of the field's uses. Written to
 	// graph.json; empty on other edges, and on a graph extracted before them.
 	lines []int

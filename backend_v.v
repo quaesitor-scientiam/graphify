@@ -115,6 +115,8 @@ mut:
 	// real_path is the file on disk, for resolve_import; '' for text
 	real_path string
 	mod_id    string
+	// declared is the module name the file states, `main` when it states none
+	declared string
 	// imports maps each name an import is used by in code (its alias, or the
 	// last segment of its path) to the module's resolved path (resolve_import),
 	// `geometry` -> `v.tests.geometry`
@@ -133,6 +135,8 @@ mut:
 	// before reaching it: how it is used, and the method called on it (field_uses.v)
 	field_roles   map[int]FieldRole
 	field_methods map[int]string
+	// not_uses holds the nodes that are no use of a constant (record_const_use)
+	not_uses map[int]bool
 }
 
 fn extract_v3(path string, src string, rel string, real_path string) FileResult {
@@ -856,6 +860,7 @@ fn (mut f V3File) extract(root flat.NodeId) ([]Symbol, []Edge) {
 		}
 	}
 	f.mod_id = module_id(f.rel, declared)
+	f.declared = declared
 	mod_id := f.mod_id
 	syms << Symbol{
 		id:        mod_id
@@ -1479,12 +1484,16 @@ fn (mut f V3File) extract_fn(id flat.NodeId, mut syms []Symbol, mut edges []Edge
 	mut rseen := map[string]bool{}
 	if is_method {
 		f.add_type_ref(fid, recv_typ, mut edges, mut rseen)
+		f.add_size_uses(fid, f.node(params[0]).typ_text(), line, mut edges)
 	}
 	for i := start; i < params.len; i++ {
-		f.add_type_ref(fid, f.node(params[i]).typ_text(), mut edges, mut rseen)
+		pn := f.node(params[i])
+		f.add_type_ref(fid, pn.typ_text(), mut edges, mut rseen)
+		f.add_size_uses(fid, pn.typ_text(), f.line_of(pn.pos.offset), mut edges)
 	}
 	if n.typ_text() != '' && n.typ_text() != 'void' {
 		f.add_type_ref(fid, n.typ_text(), mut edges, mut rseen)
+		f.add_size_uses(fid, n.typ_text(), line, mut edges)
 	}
 	mut locals := map[string]string{}
 	mut vars := map[string]string{}
@@ -1630,6 +1639,8 @@ fn (mut f V3File) extract_struct(id flat.NodeId, mut syms []Symbol, mut edges []
 				file: f.rel
 			}
 			add_ref(sid, f.type_ref(embedded), f.rel, mut edges, mut rseen)
+			// `Base[[size]int]` sizes an array in its type argument
+			f.add_size_uses(sid, embedded, f.line_of(fd.pos.offset), mut edges)
 			// a default `Base = value` is also the field its calls are made from, so it
 			// continues below as before; only a written type, `Base Type`, ends here
 			if fd.typ_text() != '' {
@@ -1654,6 +1665,7 @@ fn (mut f V3File) extract_struct(id flat.NodeId, mut syms []Symbol, mut edges []
 		mut fseen := map[string]bool{}
 		f.walk_initializer(.field, fname, fline, f.kids(k), mut edges, mut fseen)
 		f.add_type_ref(sid, fd.typ_text(), mut edges, mut rseen)
+		f.add_size_uses(sid, fd.typ_text(), fline, mut edges)
 	}
 }
 
@@ -1689,6 +1701,16 @@ fn (mut f V3File) extract_enum(id flat.NodeId, mut syms []Symbol, mut edges []Ed
 		parent:    f.mod_id
 		doc:       doc_from(f.lines, line)
 	})
+	// an enum's edges are only the constants its values name, `a = size`
+	ctx := V3CallCtx{
+		from: '${f.mod_id}.${short}'
+	}
+	for k in f.kids(id) {
+		mut used := []Edge{}
+		mut seen := map[string]bool{}
+		f.walk_list(f.kids(k), ctx, mut used, mut seen)
+		edges << used.filter(it.to.starts_with(const_use))
+	}
 }
 
 fn (mut f V3File) extract_interface(id flat.NodeId, mut syms []Symbol, mut edges []Edge) {
@@ -1729,12 +1751,14 @@ fn (mut f V3File) extract_interface(id flat.NodeId, mut syms []Symbol, mut edges
 				if pn.kind == .param {
 					parts << f.param_text(pn, f.type_text(pn.typ_text()))
 					f.add_type_ref(mid, pn.typ_text(), mut edges, mut mseen)
+					f.add_size_uses(mid, pn.typ_text(), mline, mut edges)
 				}
 			}
 			mut sig := 'fn (${short}) ${m.value_text()}(${parts.join(', ')})'
 			if m.typ_text() != '' && m.typ_text() != 'void' {
 				sig += ' ${f.type_text(m.typ_text())}'
 				f.add_type_ref(mid, m.typ_text(), mut edges, mut mseen)
+				f.add_size_uses(mid, m.typ_text(), mline, mut edges)
 			}
 			f.add_symbol(mut syms, mut edges, Symbol{
 				id:        mid
@@ -1776,6 +1800,11 @@ fn (mut f V3File) extract_interface(id flat.NodeId, mut syms []Symbol, mut edges
 				parent:    iid
 			})
 			f.add_type_ref(iid, m.typ_text(), mut edges, mut rseen)
+			f.add_size_uses(iid, m.typ_text(), mline, mut edges)
+			// the parser leaves a size named by a constant on the field's name, `held[size]`
+			if at := m.value_text().index('[') {
+				f.add_size_uses(iid, m.value_text()[at..], mline, mut edges)
+			}
 		}
 	}
 }
@@ -1844,8 +1873,9 @@ fn (mut f V3File) extract_globals(id flat.NodeId, mut syms []Symbol, mut edges [
 		mut rseen := map[string]bool{}
 		if typ != '' {
 			// named as its calls are, since separate_member_ids may give it another id
-			f.add_type_ref(initializer_from(.global, f.rel, line, g.value_text()), g.typ_text(), mut edges,
-				mut rseen)
+			from := initializer_from(.global, f.rel, line, g.value_text())
+			f.add_type_ref(from, g.typ_text(), mut edges, mut rseen)
+			f.add_size_uses(from, g.typ_text(), line, mut edges)
 		}
 		f.walk_initializer(.global, g.value_text(), line, value, mut edges, mut rseen)
 	}
@@ -1894,6 +1924,11 @@ fn (mut f V3File) extract_type(id flat.NodeId, mut syms []Symbol, mut edges []Ed
 	mut rseen := map[string]bool{}
 	for t in parts {
 		f.add_type_ref(tid, t, mut edges, mut rseen)
+	}
+	// sizes are read from the types as written: fn_type_parts splits `[n + 1]int` on its spaces
+	written := if variants.len > 0 { variants.map(f.node(it).value_text()) } else { [n.typ_text()] }
+	for t in written {
+		f.add_size_uses(tid, t, line, mut edges)
 	}
 }
 
@@ -2593,6 +2628,7 @@ fn (mut f V3File) walk(id flat.NodeId, ctx V3CallCtx, mut edges []Edge, mut seen
 	kids := f.kids(id)
 	f.body_type_refs(n, kids, ctx, mut edges, mut seen)
 	f.record_field_uses(id, n, kids, ctx, mut edges, mut seen)
+	f.record_const_use(id, n, kids, ctx, mut edges)
 	match n.kind {
 		.call {
 			if kids.len > 0 {
@@ -3156,8 +3192,10 @@ fn (f &V3File) type_arg_text(id flat.NodeId) string {
 // `sizeof(x)` and `typeof(x)` of a variable make none, and neither does `x is $map`. A
 // struct declared in a function, which V3 names `Tick@local@App_x2e_work`, is no symbol of
 // the graph, so a use of it makes none either. A type the signature names already has its
-// edge, which keeps no lines.
+// edge, which keeps no lines. A constant that sizes a fixed array in `t` is recorded first
+// (add_size_uses).
 fn (f &V3File) add_body_ref(from string, t string, line int, mut edges []Edge, mut seen map[string]bool) {
+	f.add_size_uses(from, t, line, mut edges)
 	if t == '' || t.starts_with('$') || t.contains('@local@') {
 		return
 	}
