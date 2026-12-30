@@ -25033,6 +25033,50 @@ fn test_explain_prints_each_relation_on_its_own_line() {
 	assert g.explain_id('m.f', false) == 'fn f  (a.v:1)\nsig m.f { ... }   // a.v:1\n  | one\n  | two\ndefined in    : p (a.v:6)\ndefines       : d (a.v:3)\nembeds        : e (a.v:4)\nreferences    : r (a.v:5)\nreferenced by : q (a.v:7)\ncalls         : g (a.v:2)\ncalled by     : c (a.v:8)\n(use `get_body f` to read its source)'
 }
 
+// the module is shown from one of its files, here not the one that declares the function. The ids
+// are a merged graph's, whose source label is no part of the module's name
+fn test_explain_names_the_defining_module_without_a_location() {
+	g := Graph{
+		symbols: [Symbol{
+			...explain_sym('one::p.m', .mod_, 1)
+			name: 'p.m'
+			file: 'z.v'
+		}, explain_sym('one::p.m.f', .function, 2)]
+		edges:   [explain_edge('one::p.m', 'one::p.m.f', .defines, .extracted)]
+	}
+	assert g.explain_id('one::p.m.f', false) == 'fn f  (a.v:2)\nsig one::p.m.f { ... }   // a.v:2\ndefined in    : p.m\n(use `get_body f` to read its source)'
+	// and a library's module keeps its mark
+	base := Graph{
+		...g
+		symbols: g.symbols.map(Symbol{
+			...it
+			file: 'vlib/m/a.v'
+		})
+	}
+	layered := layer_graph(Graph{
+		symbols: [explain_sym('p.g', .function, 3)]
+	}, base)
+	assert layered.explain_id('one::p.m.f', false).contains('\ndefined in    : p.m [library]\n'), layered.explain_id('one::p.m.f',
+		false)
+	// as does a module from VMODULES, which the layer holds itself
+	file := 'vmodules/ext/a.v'
+	ext := layer_graph(Graph{
+		symbols: [explain_sym('p.g', .function, 3)]
+		edges:   [explain_edge('ext', 'ext.f', .defines, .extracted)]
+		library: Library{
+			symbols: [Symbol{
+				...explain_sym('ext', .mod_, 1)
+				file: file
+			}, Symbol{
+				...explain_sym('ext.f', .function, 2)
+				file: file
+			}]
+		}
+	}, base)
+	assert ext.explain_id('ext.f', false).contains('\ndefined in    : ext [library]\n'), ext.explain_id('ext.f',
+		false)
+}
+
 // each relation in a graph of its own, so that no other one sets its footnote
 fn test_explain_footnotes_how_each_relation_was_linked() {
 	symbols := [explain_sym('m.f', .function, 1), explain_sym('m.a', .function, 2),
