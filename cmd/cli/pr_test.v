@@ -69,7 +69,7 @@ fn test_the_command_reports_a_pull_request_takes_a_lock_and_removes_what_it_made
 	clone := os.join_path(tmp, 'clone')
 	os.mkdir_all(origin)!
 	cli_git(origin, 'init', '-q', '-b', 'main')
-	before := 'module m\n\nfn p() {}\n\nfn user() {\n\tp()\n}\n'
+	before := 'module m\n\nfn p() {}\n\nfn user() {\n\tp()\n}\n\nfn top() {\n\tuser()\n}\n'
 	fork := cli_commit(origin, before)
 	cli_git(origin, 'checkout', '-q', '-b', 'topic')
 	after := before.replace('fn p() {}', 'fn p() {\n\tprintln(1)\n}') + '\nfn q() {}\n'
@@ -96,6 +96,16 @@ fn test_the_command_reports_a_pull_request_takes_a_lock_and_removes_what_it_made
 	assert report.contains('added (1)\n  m.q '), report
 	assert report.contains('changed (1)\n  m.p ') && report.contains('called by m.user'), report
 	assert !report.contains('removed ('), report
+	// `top` calls `user`, which calls the changed `p`: affected, two steps away
+	assert report.contains('also affected m.top ') && report.contains('m.p <-calls- m.user <-calls- m.top'), report
+	// one step reaches the callers only, and says there is more
+	shallow := cli_must([cli, 'pr', '7', '--depth', '1', '--store', store]).replace('\r\n', '\n')
+	assert shallow.contains('called by m.user') && !shallow.contains('also affected'), shallow
+	assert shallow.contains('more than 1 step away are not followed'), shallow
+	for bad in ['0', '00', 'x', '-1', '+1', '1.5', '1e3', '1234567890'] {
+		res := os.exec([cli, 'pr', '7', '--depth', bad, '--store', store])
+		assert res.exit_code != 0 && res.output.contains('--depth needs a whole number'), res.output
+	}
 	project := graphify.worktree_store(os.join_path(os.cache_dir(), 'graphify', 'pr'), clone)
 	head_folder := os.join_path(project, '7', 'head')
 	assert os.read_file(os.join_path(head_folder, 'a.v'))!.contains('fn q()')

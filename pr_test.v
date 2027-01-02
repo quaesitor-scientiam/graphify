@@ -529,7 +529,7 @@ fn test_the_report_lists_each_kind_in_order_and_cuts_long_caller_lists() {
 		want << '    called by c${i:02}   // c.v:${i + 1}'
 	}
 	want << ['    … and 2 more callers', '', 'removed (1)', '  r   // a.v:9', '',
-		'Only .v files are compared, by the text of each declaration: one that only uses a changed constant or type is not listed.']
+		'Only .v files are compared, by the text of each declaration: a declaration that only uses a changed one is listed under it as affected, not as changed.']
 	assert report.split('\n') == want
 }
 
@@ -810,4 +810,464 @@ fn test_the_text_of_a_declaration_ends_before_blank_and_comment_lines() {
 		end_line: 3
 	}
 	assert declaration_text(['x', '// c', '// d'], moved, []) == '// c'
+}
+
+// pr_changes_of is declaration_changes of two trees, each written to a new temp
+// folder.
+fn pr_changes_of(before map[string]string, after map[string]string, opts PrOptions) []PrChange {
+	tmp := pr_temp_dir()
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	mut graphs := []Graph{}
+	for i, files in [before, after] {
+		dir := os.join_path(tmp, ['before', 'after'][i])
+		for rel, src in files {
+			os.mkdir_all(os.dir(os.join_path(dir, rel))) or { panic(err) }
+			os.write_file(os.join_path(dir, rel), src) or { panic(err) }
+		}
+		graphs << build_graph(root: dir)
+	}
+	return declaration_changes(graphs[0], graphs[1], opts)
+}
+
+// step_text is one step of a path as `kind:id`, with a `?` after the kind when the
+// graph chose the edge among candidates.
+fn step_text(s PrStep) string {
+	return '${s.kind}${if s.uncertain { '?' } else { '' }}:${s.sym.id}'
+}
+
+// paths_text is the declarations found, each as its path from the changed one, `|`
+// between them.
+fn paths_text(found []Affected) string {
+	return found.map(it.steps.map(step_text(it)).join(' ')).join(' | ')
+}
+
+// affected_lines is each change that has declarations affected, or a cut, as
+// `kind id => paths`, with `+n` for the n cut off and `beyond` for a limit of depth.
+fn affected_lines(changes []PrChange) []string {
+	mut out := []string{}
+	for c in changes {
+		if c.affected.len == 0 && c.more_affected == 0 && !c.unfollowed {
+			continue
+		}
+		more := if c.more_affected > 0 { ' +${c.more_affected}' } else { '' }
+		beyond := if c.unfollowed { ' beyond' } else { '' }
+		out << '${c.kind} ${c.sym.id} => ${paths_text(c.affected)}${more}${beyond}'
+	}
+	return out
+}
+
+const pr_chain = 'module m
+
+fn f() int {
+	return 1
+}
+
+fn g() int {
+	return f()
+}
+
+fn h() int {
+	return g()
+}
+'.replace('\r\n', '\n')
+
+fn test_a_changed_declaration_names_what_reaches_it_past_its_direct_callers() {
+	changes := pr_changes_of({
+		'm/a.v': pr_chain
+	}, {
+		'm/a.v': pr_chain.replace('return 1', 'return 2')
+	})
+	// g calls f directly and is listed as its caller; h is the one affected
+	assert changes.map(it.callers.map(it.id)) == [['m.g']]
+	assert affected_lines(changes) == ['changed m.f => calls:m.g calls:m.h']
+}
+
+const pr_uses = 'module m
+
+const limit = 1
+
+struct Conf {
+	x int
+}
+
+fn uses() int {
+	return limit
+}
+
+fn take(c Conf) int {
+	return 0
+}
+
+fn rd(c Conf) int {
+	return c.x
+}
+
+fn wr(mut c Conf) {
+	c.x = 1
+}
+'.replace('\r\n', '\n')
+
+fn test_a_changed_constant_is_reached_by_the_declarations_that_use_it() {
+	assert affected_lines(pr_changes_of({
+		'm/a.v': pr_uses
+	}, {
+		'm/a.v': pr_uses.replace('limit = 1', 'limit = 2')
+	})) == ['changed m.limit => references:m.uses']
+}
+
+fn test_a_changed_type_and_field_are_reached_by_the_users_of_each() {
+	assert affected_lines(pr_changes_of({
+		'm/a.v': pr_uses
+	}, {
+		'm/a.v': pr_uses.replace('x int', 'x i64')
+	})) == [
+		'changed m.Conf => references:m.rd | references:m.take | references:m.wr',
+		// the graph places a field use by the type it infers for the receiver
+		'changed m.Conf.x => reads?:m.rd | writes?:m.wr',
+	]
+}
+
+fn test_a_changed_declaration_is_followed_in_the_head_and_a_removed_one_in_the_base() {
+	before := 'module m
+
+fn f() int {
+	return 1
+}
+
+fn old() int {
+	return f()
+}
+
+fn gone() {}
+
+fn user() {
+	gone()
+}
+
+fn top() {
+	user()
+}
+'.replace('\r\n', '\n')
+	after := 'module m
+
+fn f() int {
+	return 2
+}
+
+fn user() {
+	gone()
+}
+
+fn top() {
+	user()
+}
+
+fn late() int {
+	return f()
+}
+
+fn later() int {
+	return late()
+}
+'.replace('\r\n', '\n')
+	// `old` called f only in the base, and is gone; `late` and `later` are new
+	assert affected_lines(pr_changes_of({
+		'm/a.v': before
+	}, {
+		'm/a.v': after
+	})) == [
+		'changed m.f => calls:m.late calls:m.later',
+		'removed m.gone => calls:m.user calls:m.top',
+	]
+}
+
+// pr_graph is a graph of declarations `ids` and the edges `edges`.
+fn pr_graph(ids []string, edges []Edge) Graph {
+	return Graph{
+		symbols: ids.map(pr_symbol(it, 'a.v', 1))
+		edges:   edges
+	}
+}
+
+fn pr_use(from string, to string, kind EdgeKind) Edge {
+	return Edge{
+		from: from
+		to:   to
+		kind: kind
+	}
+}
+
+fn test_a_cycle_lists_each_declaration_once_and_never_the_changed_one() {
+	g := pr_graph(['m.f', 'm.g'], [pr_use('m.g', 'm.f', .calls), pr_use('m.f', 'm.g', .calls),
+		pr_use('m.f', 'm.f', .calls)])
+	r := pr_users(g).reach('m.f', 3)
+	assert paths_text(r.found) == 'calls:m.g'
+	assert !r.beyond
+}
+
+fn test_a_declaration_two_ways_away_is_listed_once_by_its_first_path() {
+	g := pr_graph(['m.a', 'm.b', 'm.c', 'm.d', 'm.e'], [pr_use('m.b', 'm.a', .calls),
+		pr_use('m.c', 'm.a', .calls), pr_use('m.d', 'm.c', .calls), pr_use('m.d', 'm.b', .calls),
+		pr_use('m.e', 'm.c', .calls)])
+	// e reaches a only through c, the second of the two at the first step
+	assert paths_text(pr_users(g).reach('m.a', 3).found) == 'calls:m.b | calls:m.c | calls:m.b calls:m.d | calls:m.c calls:m.e'
+}
+
+fn test_each_step_keeps_the_kind_of_edge_that_made_it() {
+	g := pr_graph(['m.S.x', 'm.rd', 'm.top'], [pr_use('m.rd', 'm.S.x', .reads),
+		pr_use('m.top', 'm.rd', .calls)])
+	assert paths_text(pr_users(g).reach('m.S.x', 3).found) == 'reads:m.rd | reads:m.rd calls:m.top'
+}
+
+fn test_an_edge_the_graph_chose_among_candidates_is_marked_and_a_call_nothing_declares_is_not_followed() {
+	mut edges := []Edge{}
+	for i, p in [EdgeProvenance.extracted, .inferred, .comptime, .lowered, .undeclared] {
+		edges << Edge{
+			from:       'm.c${i}'
+			to:         'm.f'
+			kind:       .calls
+			provenance: p
+		}
+	}
+	g := pr_graph(['m.f', 'm.c0', 'm.c1', 'm.c2', 'm.c3', 'm.c4'], edges)
+	assert paths_text(pr_users(g).reach('m.f', 1).found) == 'calls:m.c0 | calls?:m.c1 | calls?:m.c2 | calls:m.c3'
+}
+
+fn test_the_depth_limit_says_when_something_lies_past_it() {
+	// c4 calls c3 calls c2 calls c1 calls c0
+	ids := ['m.c0', 'm.c1', 'm.c2', 'm.c3', 'm.c4']
+	g := pr_graph(ids, [1, 2, 3, 4].map(pr_use(ids[it], ids[it - 1], .calls)))
+	assert pr_users(g).reach('m.c0', 0).found.len == 0
+	two := pr_users(g).reach('m.c0', 2)
+	assert paths_text(two.found) == 'calls:m.c1 | calls:m.c1 calls:m.c2'
+	assert two.beyond
+	assert pr_users(g).reach('m.c0', 3).beyond
+	four := pr_users(g).reach('m.c0', 4)
+	assert four.found.len == 4
+	assert !four.beyond
+	// a user already reached is not "past" the limit
+	loop := pr_graph(['m.a', 'm.b'], [pr_use('m.b', 'm.a', .calls), pr_use('m.a', 'm.b', .calls)])
+	assert !pr_users(loop).reach('m.a', 1).beyond
+}
+
+fn test_the_direct_callers_are_left_out_of_the_affected_and_the_rest_is_cut_at_a_limit() {
+	g := pr_graph(['m.f', 'm.a', 'm.b', 'm.c'], [pr_use('m.a', 'm.f', .calls),
+		pr_use('m.b', 'm.f', .reads), pr_use('m.c', 'm.a', .calls)])
+	found := pr_users(g).reach('m.f', 3).found
+	callers := [pr_symbol('m.a', 'a.v', 1)]
+	kept, more := cut_affected(found, callers, 50)
+	// the caller a is left out (it is listed as one), b and c stay
+	assert paths_text(kept) == 'reads:m.b | calls:m.a calls:m.c'
+	assert more == 0
+	kept2, more2 := cut_affected(found, callers, 1)
+	assert paths_text(kept2) == 'reads:m.b'
+	assert more2 == 1
+	// every caller is left out, not the first or the last only
+	both := [pr_symbol('m.a', 'a.v', 1), pr_symbol('m.c', 'a.v', 1)]
+	kept3, more3 := cut_affected(found, both, 50)
+	assert paths_text(kept3) == 'reads:m.b'
+	assert more3 == 0
+}
+
+fn test_the_report_names_each_path_and_says_what_it_cut() {
+	f := pr_symbol('m.f', 'a.v', 1)
+	g := pr_symbol('m.g', 'a.v', 2)
+	h := pr_symbol('m.h', 'a.v', 3)
+	report := pr_report([
+		PrChange{
+			kind:          .changed
+			sym:           f
+			callers:       [g]
+			affected:      [
+				Affected{
+					steps: [PrStep{
+						sym:  g
+						kind: .calls
+					}, PrStep{
+						sym:       h
+						kind:      .reads
+						uncertain: true
+					}]
+				},
+			]
+			more_affected: 4
+			unfollowed:    true
+			depth:         3
+		},
+	])
+	assert report.split('\n') == ['changed (1)', '  m.f   // a.v:1', '    called by m.g   // a.v:2',
+		'    also affected m.h   // a.v:3   m.f <-calls- m.g <-reads (uncertain)- m.h',
+		'    … and 4 more affected', '    … declarations more than 3 steps away are not followed',
+		'',
+		'Only .v files are compared, by the text of each declaration: a declaration that only uses a changed one is listed under it as affected, not as changed.']
+}
+
+fn test_of_two_uses_by_one_declaration_the_first_kind_and_the_certain_one_are_taken() {
+	g := pr_graph(['m.f', 'm.c', 'm.d'], [pr_use('m.c', 'm.f', .reads), pr_use('m.c', 'm.f', .calls),
+		Edge{
+			from:       'm.d'
+			to:         'm.f'
+			kind:       .calls
+			provenance: .inferred
+		}, pr_use('m.d', 'm.f', .calls)])
+	assert paths_text(pr_users(g).reach('m.f', 1).found) == 'calls:m.c | calls:m.d'
+}
+
+fn test_users_past_the_limit_are_found_under_any_declaration_of_the_last_step() {
+	// a and b call f; x uses a only
+	g := pr_graph(['m.f', 'm.a', 'm.b', 'm.x'], [pr_use('m.a', 'm.f', .calls),
+		pr_use('m.b', 'm.f', .calls), pr_use('m.x', 'm.a', .calls)])
+	assert pr_users(g).reach('m.f', 1).beyond
+	// y uses b only
+	h := pr_graph(['m.f', 'm.a', 'm.b', 'm.y'], [pr_use('m.a', 'm.f', .calls),
+		pr_use('m.b', 'm.f', .calls), pr_use('m.y', 'm.b', .calls)])
+	assert pr_users(h).reach('m.f', 1).beyond
+	// one of a's users is reached already and the other is not, in either order
+	first := pr_graph(['m.f', 'm.a', 'm.p', 'm.q'], [pr_use('m.a', 'm.f', .calls),
+		pr_use('m.q', 'm.f', .calls), pr_use('m.p', 'm.a', .calls), pr_use('m.q', 'm.a', .calls)])
+	assert pr_users(first).reach('m.f', 1).beyond
+	last := pr_graph(['m.f', 'm.a', 'm.b', 'm.z'], [pr_use('m.a', 'm.f', .calls),
+		pr_use('m.b', 'm.f', .calls), pr_use('m.b', 'm.a', .calls), pr_use('m.z', 'm.a', .calls)])
+	assert pr_users(last).reach('m.f', 1).beyond
+	// a user that is no declaration of the graph is not followed, nor counted
+	ghost := pr_graph(['m.f', 'm.a'], [pr_use('m.a', 'm.f', .calls), pr_use('m.ghost', 'm.a', .calls)])
+	assert !pr_users(ghost).reach('m.f', 1).beyond
+}
+
+fn test_the_default_depth_is_three_and_an_option_changes_it() {
+	// f changed; c1 calls it, c2 calls c1, and so on to c5
+	mut src := 'module m\n\nfn f() int {\n\treturn 1\n}\n'
+	mut prev := 'f'
+	for i in 1 .. 6 {
+		src += '\nfn c${i}() int {\n\treturn ${prev}()\n}\n'
+		prev = 'c${i}'
+	}
+	before := {
+		'm/a.v': src
+	}
+	after := {
+		'm/a.v': src.replace('return 1', 'return 2')
+	}
+	by_default := pr_changes_of(before, after)
+	assert by_default[0].depth == 3
+	assert affected_lines(by_default) == ['changed m.f => calls:m.c1 calls:m.c2 | calls:m.c1 calls:m.c2 calls:m.c3 beyond']
+	one := pr_changes_of(before, after, depth: 1)
+	assert one[0].depth == 1
+	assert affected_lines(one) == ['changed m.f =>  beyond']
+	five := pr_changes_of(before, after, depth: 5)
+	assert affected_lines(five) == ['changed m.f => calls:m.c1 calls:m.c2 | calls:m.c1 calls:m.c2 calls:m.c3 | calls:m.c1 calls:m.c2 calls:m.c3 calls:m.c4 | calls:m.c1 calls:m.c2 calls:m.c3 calls:m.c4 calls:m.c5']
+}
+
+fn test_a_depth_past_every_chain_ends_when_no_user_is_left_to_follow() {
+	// --depth takes up to nine digits: the walk must stop at the end of the chain, not
+	// count to the depth
+	before := {
+		'm/a.v': 'module m\n\nfn f() int {\n\treturn 1\n}\n\nfn g() int {\n\treturn f()\n}\n'
+	}
+	after := {
+		'm/a.v': 'module m\n\nfn f() int {\n\treturn 2\n}\n\nfn g() int {\n\treturn f()\n}\n'
+	}
+	sw := time.new_stopwatch()
+	huge := pr_changes_of(before, after, depth: 999999999)
+	// g is the only user, and it is a direct caller: listed by the callers, not as affected
+	assert huge[0].callers.map(it.id) == ['m.g']
+	assert huge[0].affected.len == 0 && huge[0].more_affected == 0 && !huge[0].unfollowed
+	assert sw.elapsed().seconds() < 5.0, 'took ${sw.elapsed().seconds()} s'
+}
+
+fn test_users_of_a_changed_method_by_slice_syntax_are_followed_and_not_marked_uncertain() {
+	// `a[1..]` writes no call: the graph has a `lowered` call of array.slice, which is
+	// certain, so a path through it carries no `?`
+	builtin := 'module builtin\n\npub fn (a array) slice(start int, end int) array {\n\treturn a\n}\n'
+	app := 'module app\n\nfn first() []int {\n\ta := [1, 2, 3]\n\treturn a[1..]\n}\n\nfn second() []int {\n\treturn first()\n}\n'
+	before := {
+		'vlib/builtin/array.v': builtin
+		'app/main.v':           app
+	}
+	after := {
+		'vlib/builtin/array.v': builtin.replace('return a', 'return a.clone()')
+		'app/main.v':           app
+	}
+	changes := pr_changes_of(before, after)
+	assert changes.map(it.sym.id) == ['vlib.builtin.array.slice']
+	assert changes[0].callers.map(it.id) == ['app.first']
+	assert affected_lines(changes) == ['changed vlib.builtin.array.slice => calls:app.first calls:app.second']
+}
+
+fn test_a_change_lists_at_most_fifty_affected_and_counts_the_rest() {
+	// g calls the changed f, and 55 declarations call g
+	mut src := 'module m\n\nfn f() int {\n\treturn 1\n}\n\nfn g() int {\n\treturn f()\n}\n'
+	for i in 0 .. 55 {
+		src += '\nfn u${i:02}() int {\n\treturn g()\n}\n'
+	}
+	changes := pr_changes_of({
+		'm/a.v': src
+	}, {
+		'm/a.v': src.replace('return 1', 'return 2')
+	})
+	assert changes.len == 1
+	assert changes[0].affected.len == 50
+	assert changes[0].more_affected == 5
+	assert changes[0].affected[49].sym().id == 'm.u49'
+	assert !changes[0].unfollowed
+}
+
+fn test_two_copies_of_a_declaration_that_both_changed_are_both_listed() {
+	win := 'module m\n\nfn p() int {\n\treturn 1\n}\n'
+	nix := 'module m\n\nfn p() int {\n\treturn 2\n}\n'
+	changed := pr_changes_of({
+		'm/a_windows.v': win
+		'm/a_nix.v':     nix
+	}, {
+		'm/a_windows.v': win.replace('1', '3')
+		'm/a_nix.v':     nix.replace('2', '4')
+	})
+	assert changed.map('${it.kind} ${it.sym.loc()}') == ['changed m/a_nix.v:3',
+		'changed m/a_windows.v:3']
+}
+
+fn test_the_report_says_step_for_one_and_steps_for_any_other_depth() {
+	f := pr_symbol('m.f', 'a.v', 1)
+	g := pr_symbol('m.g', 'a.v', 2)
+	h := pr_symbol('m.h', 'a.v', 3)
+	for d in [1, 0, 2] {
+		report := pr_report([
+			PrChange{
+				kind:       .changed
+				sym:        f
+				affected:   [
+					Affected{
+						steps: [PrStep{
+							sym:  g
+							kind: .calls
+						}]
+					},
+					Affected{
+						steps: [PrStep{
+							sym:  h
+							kind: .references
+						}]
+					},
+				]
+				unfollowed: true
+				depth:      d
+			},
+		]).split('\n')
+		// both are listed, in order
+		assert report[2] == '    also affected m.g   // a.v:2   m.f <-calls- m.g'
+		assert report[3] == '    also affected m.h   // a.v:3   m.f <-references- m.h'
+		unit := if d == 1 { 'step' } else { 'steps' }
+		assert report[4] == '    … declarations more than ${d} ${unit} away are not followed'
+	}
+}
+
+fn test_a_declaration_with_a_copy_for_each_platform_is_shown_as_the_last_copy_in_the_graph() {
+	g := Graph{
+		symbols: [pr_symbol('m.f', 'a.v', 1), pr_symbol('m.g', 'a_windows.v', 1),
+			pr_symbol('m.g', 'a_nix.v', 1)]
+		edges:   [pr_use('m.g', 'm.f', .calls)]
+	}
+	assert pr_users(g).reach('m.f', 1).found[0].sym().file == 'a_nix.v'
 }

@@ -450,12 +450,21 @@ as complete:
 origin is on GitHub, fetches the pull request, checks out its head and the commit
 it branched from in worktrees under the user's cache directory (`graphify/pr`),
 extracts both, and lists the declarations added, changed and removed, with the
-direct callers of the changed and removed ones. It prints the two folders, which
+direct callers of the changed and removed ones. It also lists, as `also affected`,
+the declarations that use one of them through others: by a call, a mention of a
+type or constant, or a read or write of a field, up to three steps away
+(`--depth n` changes that), with the path to each. A changed declaration's users
+are followed in the pull request's graph and a removed one's in the branch
+point's; at most 50 are listed for one, and the report says how many it left out
+and when users lie past the depth. A step the graph picked among candidates is
+marked `(uncertain)`; a call the source never writes, slice syntax `a[1..]`, is
+shown as a call of `array.slice` and is not marked. These are the paths the graph
+has, not what V's checker would find. It prints the two folders, which
 the MCP tools take as `folder`. It needs `gh`, signed in. Only `.v` files are
 compared, each declaration by its own text, its doc comment and attributes
 included, so one moved within its module without an edit is not listed (one moved
 to another module is listed as removed and added), nor is one that only uses a
-changed constant or type. Where the request branched
+changed one, except under the changed one as affected. Where the request branched
 comes from GitHub's list of its commits, so a merged one, or one whose base
 branch is gone, is compared too; GitHub lists at most 250, and a larger request
 is refused. A second run on a pull request another run is working on stops with

@@ -5,10 +5,20 @@ import graphify
 
 // cmd_pr builds the graphs of a pull request and of where it branched, each from a
 // worktree of its own, and reports the declarations it changes. The repository is
-// that of the project graph in the store that the working directory is in.
+// that of the project graph in the store that the working directory is in. `--depth n`
+// is how many steps from a changed declaration the report follows its users.
 fn cmd_pr(args []string) {
 	text := positional(args, 0) or { fail('pr: needs a pull request number') }
 	number := graphify.pr_number(text) or { fail('pr: ${text} is not a pull request number') }
+	opts := if '--depth' in args {
+		d := str_flag(args, '--depth') or { '' }
+		n := graphify.pr_number(d) or { fail('pr: --depth needs a whole number of 1 or more') }
+		graphify.PrOptions{
+			depth: n
+		}
+	} else {
+		graphify.PrOptions{}
+	}
 	store := store_dir(args)
 	if store == '' {
 		fail('pr: needs a central store (--store or GRAPHIFY_STORE)')
@@ -75,7 +85,7 @@ fn cmd_pr(args []string) {
 	println('pull request ${number}: ${commits.branch_point[..10]}..${commits.head[..10]}')
 	println('its folder:          ${roots[1]}')
 	println('branch point folder: ${roots[0]}\n')
-	println(graphify.pr_report(graphify.declaration_changes(graphs[0], graphs[1])))
+	println(graphify.pr_report(graphify.declaration_changes(graphs[0], graphs[1], opts)))
 }
 
 // pr_commit_list is the hashes of the commits of pull request `number` of the
