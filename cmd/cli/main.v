@@ -27,12 +27,16 @@ usage:
   graphify diff    <old.json> <new.json>   list symbols in <old> missing from <new>,
                                             grouped by file and why (parse failure,
                                             stale cache, or a genuine change)
-  graphify pr <number> [--remove]          graph a pull request of the project the
+  graphify pr <number> [--remove] [--depth n]
+                                            graph a pull request of the project the
                                             working directory is in, and the point it
                                             branched from, and list the declarations
                                             it adds, changes and removes with their
-                                            callers (needs gh and a store); --remove
-                                            deletes what it made
+                                            callers, and the declarations that use a
+                                            changed or removed one up to n steps away
+                                            (default 3) by a call, a type or constant,
+                                            or a field read or write (needs gh and a
+                                            store); --remove deletes what it made
 
 query options:
   --budget <n>   token budget for the result (default 2000)
@@ -599,7 +603,7 @@ fn extracted_for(store string, root string) bool {
 
 // value_flags are the flags followed by a value.
 const value_flags = ['--budget', '--graph', '--base', '--source-dir', '--out', '--store', '--labels',
-	'--resolution', '--restarts', '--routes']
+	'--resolution', '--restarts', '--routes', '--depth']
 
 // check_values fails on a flag of value_flags with no value after it, which would
 // otherwise go unread: `overview --store` read no store.

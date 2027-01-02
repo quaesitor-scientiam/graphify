@@ -11,14 +11,62 @@ pub enum PrChangeKind {
 	changed
 }
 
+// default_pr_depth is how many steps from a changed declaration the report follows
+// the declarations that use it.
+const default_pr_depth = 3
+
+// max_pr_affected is how many affected declarations one change lists.
+const max_pr_affected = 50
+
+// PrOptions are what declaration_changes may be told: `depth`, how many steps it
+// follows users from a changed or removed declaration.
+@[params]
+pub struct PrOptions {
+pub:
+	depth int = default_pr_depth
+}
+
+// PrStep is one declaration on the path from a changed one to one it affects: `sym`
+// uses the declaration before it (for the first step, the changed one) by an edge of
+// `kind`. `uncertain` is set when the graph picked that edge among candidates, or
+// it stands for one of several that a comptime loop may reach.
+pub struct PrStep {
+pub:
+	sym       Symbol
+	kind      EdgeKind
+	uncertain bool
+}
+
+// Affected is a declaration that uses a changed or removed one, directly or through
+// others: `steps` are the declarations from the changed one outward, the affected
+// one last.
+pub struct Affected {
+pub:
+	steps []PrStep
+}
+
+// sym is the affected declaration.
+pub fn (a Affected) sym() Symbol {
+	return a.steps.last().sym
+}
+
 // PrChange is one declaration a pull request added, removed or changed: `sym`
 // as the pull request has it, or as the branch point had a removed one, and
 // `callers`, the declarations that call a changed or removed one directly.
+// `affected` are the other declarations that use it, by a call, a mention of its
+// type or constant, or a read or write of its field, up to `depth` steps away: in
+// the pull request's graph for a changed one, in the branch point's for a removed
+// one. `more_affected` is how many more there were than max_pr_affected, and
+// `unfollowed` says users lie beyond `depth`.
 pub struct PrChange {
 pub:
-	kind    PrChangeKind
-	sym     Symbol
-	callers []Symbol
+	kind          PrChangeKind
+	sym           Symbol
+	callers       []Symbol
+	affected      []Affected
+	more_affected int
+	unfollowed    bool
+	depth         int
 }
 
 // PrDecl is a declaration and its own source text.
@@ -127,6 +175,150 @@ fn left_over(all []PrDecl, others []PrDecl) []PrDecl {
 	return out
 }
 
+// pr_walked are the edges a change reaches its users by: a call, a mention of a type
+// or constant, and a read or write of a field.
+const pr_walked = [EdgeKind.calls, .references, .reads, .writes]
+
+// PrUse is one declaration that uses another, by an edge of `kind`.
+struct PrUse {
+	from      string
+	kind      EdgeKind
+	uncertain bool
+}
+
+// PrUsers is a graph's edges turned around: `by` is, for each declaration, those
+// that use it, in the order of their ids, then of the kind of use, then certain before
+// uncertain. One that uses it in two ways is there once for each; reach takes the first.
+struct PrUsers {
+	by      map[string][]PrUse
+	symbols map[string]Symbol
+}
+
+// pr_users turns the edges of `g` that pr_walked names around. A call that no
+// declaration is behind (undeclared) and a use of itself are left out. A use the
+// graph picked among candidates (inferred) or one that a comptime loop may reach
+// is uncertain; of two edges that differ only in that, the certain one comes first.
+fn pr_users(g Graph) PrUsers {
+	mut by := map[string][]PrUse{}
+	for e in g.edges {
+		if e.kind !in pr_walked || e.from == e.to || e.provenance == .undeclared {
+			continue
+		}
+		by[e.to] << PrUse{
+			from:      e.from
+			kind:      e.kind
+			uncertain: e.provenance in [.inferred, .comptime]
+		}
+	}
+	for id in by.keys() {
+		mut uses := by[id].clone()
+		uses.sort_with_compare(fn (a &PrUse, b &PrUse) int {
+			if a.from != b.from {
+				return if a.from < b.from { -1 } else { 1 }
+			}
+			if a.kind != b.kind {
+				return if int(a.kind) < int(b.kind) { -1 } else { 1 }
+			}
+			return int(a.uncertain) - int(b.uncertain)
+		})
+		by[id] = uses
+	}
+	mut symbols := map[string]Symbol{}
+	for s in g.symbols {
+		symbols[s.id] = s
+	}
+	return PrUsers{by, symbols}
+}
+
+// PrNode is a declaration reached, and the path it was reached by.
+struct PrNode {
+	id    string
+	steps []PrStep
+}
+
+// PrReach is what reach found: `found` are the declarations that use the seed,
+// nearest first, and `beyond` says users of the last ones lie past the depth.
+struct PrReach {
+	found  []Affected
+	beyond bool
+}
+
+// reach follows the users of `seed`, then theirs, up to `depth` steps, and gives each
+// declaration once, by the first path to it: nearest first, and at one distance in
+// the order of the declarations it was reached from, then of their ids. It never gives
+// `seed`. `beyond` is set when a declaration reached at the last step has a user
+// not yet seen, so that a cycle back to one already reached is not beyond. A user the
+// graph has no declaration for is not followed. A declaration that several files have
+// under one id (a copy for each platform) is shown as the last of them in the graph,
+// as direct_callers does.
+fn (u PrUsers) reach(seed string, depth int) PrReach {
+	mut found := []Affected{}
+	mut seen := {
+		seed: true
+	}
+	mut level := [PrNode{
+		id: seed
+	}]
+	for _ in 0 .. depth {
+		// depth may be any count a command line gives: stop when nothing is left to follow
+		if level.len == 0 {
+			break
+		}
+		mut next := []PrNode{}
+		for n in level {
+			for x in u.by[n.id] {
+				if x.from in seen {
+					continue
+				}
+				sym := u.symbols[x.from] or { continue }
+				seen[x.from] = true
+				mut steps := n.steps.clone()
+				steps << PrStep{
+					sym:       sym
+					kind:      x.kind
+					uncertain: x.uncertain
+				}
+				next << PrNode{x.from, steps}
+			}
+		}
+		for n in next {
+			found << Affected{n.steps}
+		}
+		level = next.clone()
+	}
+	mut beyond := false
+	for n in level {
+		for x in u.by[n.id] {
+			if x.from !in seen && x.from in u.symbols {
+				beyond = true
+			}
+		}
+	}
+	return PrReach{found, beyond}
+}
+
+// cut_affected is `found` without the declarations that are `callers` (the report
+// lists those itself), and only its first `limit`, with how many more there were.
+fn cut_affected(found []Affected, callers []Symbol, limit int) ([]Affected, int) {
+	mut direct := map[string]bool{}
+	for c in callers {
+		direct[c.id] = true
+	}
+	mut kept := []Affected{}
+	mut more := 0
+	for a in found {
+		if a.sym().id in direct {
+			continue
+		}
+		if kept.len < limit {
+			kept << a
+		} else {
+			more++
+		}
+	}
+	return kept, more
+}
+
 // direct_callers is, for each id of `ids`, the declarations of `g` with a call to
 // it, in the order of their ids.
 fn direct_callers(g Graph, ids map[string]bool) map[string][]Symbol {
@@ -153,8 +345,10 @@ fn direct_callers(g Graph, ids map[string]bool) map[string][]Symbol {
 // declarations only `head` has (added), only `base` has (removed), and those whose
 // own text differs (changed). One moved, within its file or to another of its
 // module, with the same text is no change; in another module it has another id, so
-// it is removed and added. The order is by id, then kind.
-pub fn declaration_changes(base Graph, head Graph) []PrChange {
+// it is removed and added. The order is by id, then kind. A changed or removed
+// declaration also lists the declarations that use it (see PrChange.affected), up
+// to `opts.depth` steps away.
+pub fn declaration_changes(base Graph, head Graph, opts PrOptions) []PrChange {
 	mut files := files_that_differ(base, head)
 	for file, _ in files_that_differ(head, base) {
 		files[file] = true
@@ -197,17 +391,37 @@ pub fn declaration_changes(base Graph, head Graph) []PrChange {
 	// who calls a removed declaration is known only where it still was
 	now := direct_callers(head, changed)
 	then := direct_callers(base, removed)
+	// the users are followed in the same graph as the callers are found in
+	head_users := if changed.len > 0 { pr_users(head) } else { PrUsers{} }
+	base_users := if removed.len > 0 { pr_users(base) } else { PrUsers{} }
 	mut out := []PrChange{cap: found.len}
 	for c in found {
-		callers := match c.kind {
-			.changed { now[c.sym.id] }
-			.removed { then[c.sym.id] }
-			.added { []Symbol{} }
+		if c.kind == .added {
+			out << c
+			continue
 		}
+		callers := if c.kind == .changed { now[c.sym.id] } else { then[c.sym.id] }
+		users := if c.kind == .changed { head_users } else { base_users }
+		reached := users.reach(c.sym.id, opts.depth)
+		affected, more := cut_affected(reached.found, callers, max_pr_affected)
 		out << PrChange{
 			...c
-			callers: callers
+			callers:       callers
+			affected:      affected
+			more_affected: more
+			unfollowed:    reached.beyond
+			depth:         opts.depth
 		}
+	}
+	return out
+}
+
+// affected_path is the path to an affected declaration from the changed one `seed`,
+// as `seed <-calls- a <-reads- b`: each declaration uses the one before it.
+fn affected_path(seed string, a Affected) string {
+	mut out := seed
+	for s in a.steps {
+		out += ' <-${s.kind}${if s.uncertain { ' (uncertain)' } else { '' }}- ${s.sym.id}'
 	}
 	return out
 }
@@ -234,12 +448,23 @@ pub fn pr_report(changes []PrChange) string {
 			if c.callers.len > shown.len {
 				out << '    … and ${c.callers.len - shown.len} more callers'
 			}
+			for a in c.affected {
+				s := a.sym()
+				out << '    also affected ${s.id}   // ${s.loc()}   ${affected_path(c.sym.id, a)}'
+			}
+			if c.more_affected > 0 {
+				out << '    … and ${c.more_affected} more affected'
+			}
+			if c.unfollowed {
+				unit := if c.depth == 1 { 'step' } else { 'steps' }
+				out << '    … declarations more than ${c.depth} ${unit} away are not followed'
+			}
 		}
 	}
 	if out.len == 0 {
 		out << '\nno declaration was added, changed or removed'
 	}
-	out << '\nOnly .v files are compared, by the text of each declaration: one that only uses a changed constant or type is not listed.'
+	out << '\nOnly .v files are compared, by the text of each declaration: a declaration that only uses a changed one is listed under it as affected, not as changed.'
 	return out.join('\n').trim_left('\n')
 }
 
